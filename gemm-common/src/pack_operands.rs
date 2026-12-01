@@ -277,10 +277,136 @@ pub unsafe fn pack_lhs<T: Copy, const N: usize, const MR: usize, S: Simd>(
 ) {
     let dst = dst.0;
     let src = src.0;
+    // A source with `k` at unit stride and a non-unit row stride is a transpose: the scalar
+    // path gathers `MR` elements at stride `src_rs` for every `k`. Load `W` consecutive `k` of
+    // `W` rows instead and transpose in registers. Selected at run time; the scalar path
+    // below stays the fallback for every other stride pattern, element size and tail.
+    #[cfg(all(target_arch = "aarch64", feature = "std"))]
+    if src_cs == 1
+        && src_rs != 1
+        && neon_pack::try_pack::<T, N, MR>(m, k, dst, src, src_rs, dst_stride)
+    {
+        return;
+    }
     S::vectorize(
         #[inline(always)]
         || pack_generic::<T, N, MR>(m, k, dst, src, src_cs, src_rs, dst_stride),
     );
+}
+
+/// NEON transposing LHS pack (t4a-gemm#28), for 4-byte elements (`f32`) only. A pure copy: every
+/// element moves as raw `u32` bits, so the packed buffer is byte-identical to [`pack_generic`]'s on every
+/// element the panels define. Padding lanes of a short last panel are not part of that promise: the
+/// scalar path zeroes them in some branches and leaves them unwritten in others, and the microkernel
+/// discards them.
+/// 8-byte elements (`f64`, `c32`) stay on the scalar path: a 2x2 `u64` transpose variant tried
+/// during development did not win consistently (see the PR; that variant is not in the tree).
+#[cfg(all(target_arch = "aarch64", feature = "std"))]
+mod neon_pack {
+    use core::arch::aarch64::*;
+
+    trait Lane: Copy {
+        /// Elements per 128-bit vector, i.e. the `k` and row block of the register transpose.
+        const W: usize;
+        /// Transposes the `W x W` block at `src` (row stride `rs`) into `W` stores of `W`
+        /// rows at `dst`, `ld` elements apart.
+        unsafe fn transpose(src: *const Self, rs: isize, dst: *mut Self, ld: usize);
+    }
+
+    impl Lane for u32 {
+        const W: usize = 4;
+        #[inline(always)]
+        unsafe fn transpose(src: *const u32, rs: isize, dst: *mut u32, ld: usize) {
+            let r0 = vld1q_u32(src);
+            let r1 = vld1q_u32(src.wrapping_offset(rs));
+            let r2 = vld1q_u32(src.wrapping_offset(2 * rs));
+            let r3 = vld1q_u32(src.wrapping_offset(3 * rs));
+            let t0 = vreinterpretq_u64_u32(vtrn1q_u32(r0, r1));
+            let t1 = vreinterpretq_u64_u32(vtrn2q_u32(r0, r1));
+            let t2 = vreinterpretq_u64_u32(vtrn1q_u32(r2, r3));
+            let t3 = vreinterpretq_u64_u32(vtrn2q_u32(r2, r3));
+            vst1q_u32(dst, vreinterpretq_u32_u64(vtrn1q_u64(t0, t2)));
+            vst1q_u32(dst.add(ld), vreinterpretq_u32_u64(vtrn1q_u64(t1, t3)));
+            vst1q_u32(dst.add(2 * ld), vreinterpretq_u32_u64(vtrn2q_u64(t0, t2)));
+            vst1q_u32(dst.add(3 * ld), vreinterpretq_u32_u64(vtrn2q_u64(t1, t3)));
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn pack<T: Copy, E: Lane, const N: usize, const MR: usize>(
+        m: usize,
+        k: usize,
+        mut dst: *mut T,
+        mut src: *const T,
+        src_rs: isize,
+        dst_stride: usize,
+    ) {
+        let w = E::W;
+        let k_vec = k / w * w;
+        let mut i = 0;
+        while i < m {
+            let width = MR.min(m - i);
+            let groups = width / w;
+            let mut kk = 0;
+            while kk < k_vec {
+                for g in 0..groups {
+                    E::transpose(
+                        src.wrapping_offset((g * w) as isize * src_rs)
+                            .wrapping_add(kk) as *const E,
+                        src_rs,
+                        dst.add(kk * MR + g * w) as *mut E,
+                        MR,
+                    );
+                }
+                // rows that do not fill a vector, then the zero padding of a short panel
+                for t in 0..w {
+                    for r in groups * w..width {
+                        *dst.add((kk + t) * MR + r) =
+                            *src.wrapping_offset(r as isize * src_rs).add(kk + t);
+                    }
+                    super::quick_zero::<T>(core::slice::from_raw_parts_mut(
+                        dst.add((kk + t) * MR + width) as _,
+                        MR - width,
+                    ));
+                }
+                kk += w;
+            }
+            if k_vec < k {
+                super::pack_generic_inner_loop::<T, N, MR>(
+                    dst.add(k_vec * MR),
+                    src.wrapping_add(k_vec),
+                    src_rs,
+                    1,
+                    width,
+                    k - k_vec,
+                );
+            }
+            src = src.wrapping_offset(src_rs * MR as isize);
+            dst = dst.add(dst_stride);
+            i += MR;
+        }
+    }
+
+    /// Packs and returns `true` if the element size and `MR` suit the register transpose and
+    /// NEON is present; returns `false` without touching `dst` otherwise.
+    #[inline(always)]
+    pub unsafe fn try_pack<T: Copy, const N: usize, const MR: usize>(
+        m: usize,
+        k: usize,
+        dst: *mut T,
+        src: *const T,
+        src_rs: isize,
+        dst_stride: usize,
+    ) -> bool {
+        if !crate::feature_detected!("neon") {
+            return false;
+        }
+        match core::mem::size_of::<T>() {
+            4 if MR % 4 == 0 => pack::<T, u32, N, MR>(m, k, dst, src, src_rs, dst_stride),
+            _ => return false,
+        }
+        true
+    }
 }
 
 #[inline(never)]
@@ -475,5 +601,103 @@ impl PackOperand<f64> for f32 {
             #[inline(always)]
             || pack_convert::<Self, f64, NR>(n, k, dst, src, src_rs, src_cs, dst_stride),
         );
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::simd::Scalar;
+
+    /// `pack_lhs` (which takes the NEON transposing path on aarch64 when it applies) must write
+    /// the same bytes as the scalar `pack_generic` in every element the packed panels define and
+    /// in the gaps between panels. The padding lanes of a short last panel are the one exception:
+    /// the scalar path zeroes them in some branches and leaves them unwritten in others (`src_width
+    /// == N`), and the microkernel discards them either way, so they are masked out here.
+    fn check<T: Copy, const N: usize, const MR: usize>(fill: impl Fn(usize) -> T) {
+        for &m in &[1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 128] {
+            for &k in &[1usize, 2, 3, 4, 5, 7, 8, 9, 31, 64, 65, 784] {
+                for &rs in &[2isize, 3, 17, 784, -5, -784] {
+                    let span = (m - 1) * rs.unsigned_abs() + k + 4;
+                    let buf: Vec<T> = (0..span).map(&fill).collect();
+                    // the origin is the lowest-addressed row so a negative stride stays inside
+                    let origin = if rs < 0 {
+                        (m - 1) * rs.unsigned_abs()
+                    } else {
+                        0
+                    };
+                    let src = unsafe { buf.as_ptr().add(origin) };
+                    let panels = m.div_ceil(MR);
+                    let dst_stride = k * MR + 3 * MR; // a gap after every panel
+                    let len = panels * dst_stride + MR;
+                    let poison = vec![0xA5u8; len * core::mem::size_of::<T>()];
+                    let mut want = poison.clone();
+                    let mut got = poison.clone();
+                    unsafe {
+                        pack_generic::<T, N, MR>(
+                            m,
+                            k,
+                            want.as_mut_ptr() as *mut T,
+                            src,
+                            1,
+                            rs,
+                            dst_stride,
+                        );
+                        pack_lhs::<T, N, MR, Scalar>(
+                            Scalar,
+                            m,
+                            k,
+                            crate::Ptr(got.as_mut_ptr() as *mut T),
+                            crate::Ptr(src as *mut T),
+                            1,
+                            rs,
+                            dst_stride,
+                        );
+                    }
+                    let sz = core::mem::size_of::<T>();
+                    for p in 0..panels {
+                        for t in 0..k {
+                            for r in 0..MR {
+                                if p * MR + r >= m {
+                                    let at = (p * dst_stride + t * MR + r) * sz;
+                                    got[at..at + sz].fill(0xA5);
+                                    want[at..at + sz].fill(0xA5);
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        got,
+                        want,
+                        "m={m} k={k} rs={rs} MR={MR} size={}",
+                        core::mem::size_of::<T>()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strided_lhs_pack_is_byte_identical_to_the_scalar_pack() {
+        let f32s = |i: usize| f32::from_bits(0x3f00_0000 ^ (i as u32).wrapping_mul(2654435761));
+        let f64s = |i: usize| {
+            f64::from_bits(0x3fe0_0000_0000_0000 ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        };
+        check::<f32, 4, 4>(f32s);
+        check::<f32, 4, 8>(f32s);
+        check::<f32, 4, 12>(f32s);
+        check::<f32, 4, 16>(f32s);
+        check::<f32, 4, 10>(f32s); // MR % 4 != 0: scalar fallback
+                                   // 8- and 16-byte elements stay on the scalar path; the check pins that they still agree
+        check::<f64, 2, 4>(f64s);
+        check::<f64, 2, 8>(f64s);
+        check::<crate::gemm::c32, 2, 4>(|i| crate::gemm::c32 {
+            re: f32s(i),
+            im: f32s(i + 1),
+        });
+        check::<crate::gemm::c64, 1, 2>(|i| crate::gemm::c64 {
+            re: f64s(i),
+            im: f64s(i + 1),
+        });
     }
 }

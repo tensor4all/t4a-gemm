@@ -49,3 +49,19 @@ jobs:
         uses: codecov/codecov-action@v3
         with:
           files: lcov.info
+
+  aarch64-check:
+    name: aarch64-type-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@master
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          targets: aarch64-unknown-linux-gnu
+      # No arm64 runner is configured for this organisation (macos-14 is refused), so the NEON
+      # LHS pack is type-checked here and executed by the byte-identity test on an arm64 host.
+      - name: Type-check the aarch64 code, tests included
+        run: cargo check --package t4a-gemm-common --lib --tests --target aarch64-unknown-linux-gnu
