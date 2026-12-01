@@ -14,11 +14,7 @@ fn bench<T: Copy + Default, const N: usize, const MR: usize>(
     rs: isize,
     cs: isize,
 ) {
-    let span = if cs == 1 {
-        (m - 1) * rs as usize + k
-    } else {
-        (k - 1) * cs as usize + m
-    };
+    let span = (m - 1) * rs.unsigned_abs() + (k - 1) * cs.unsigned_abs() + 1;
     let src = vec![T::default(); span + 8];
     let mut dst = vec![T::default(); k * MR * m.div_ceil(MR) + 64];
     let stride = k * MR;

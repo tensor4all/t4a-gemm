@@ -49,3 +49,16 @@ jobs:
         uses: codecov/codecov-action@v3
         with:
           files: lcov.info
+
+  aarch64:
+    name: aarch64-pack-lhs
+    runs-on: macos-14
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@master
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+      - name: Test the NEON LHS pack against the scalar pack
+        run: cargo test --release --package t4a-gemm-common --lib pack_operands

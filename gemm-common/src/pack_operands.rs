@@ -295,7 +295,10 @@ pub unsafe fn pack_lhs<T: Copy, const N: usize, const MR: usize, S: Simd>(
 }
 
 /// NEON transposing LHS pack (t4a-gemm#28), for 4-byte elements (`f32`) only. A pure copy: every
-/// element moves as raw `u32` bits, so the packed buffer is byte-identical to [`pack_generic`]'s.
+/// element moves as raw `u32` bits, so the packed buffer is byte-identical to [`pack_generic`]'s on every
+/// element the panels define. Padding lanes of a short last panel are not part of that promise: the
+/// scalar path zeroes them in some branches and leaves them unwritten in others, and the microkernel
+/// discards them.
 /// 8-byte elements (`f64`, `c32`) are left on the scalar path on purpose: a 2x2 transpose moves
 /// only two elements per vector, and measured on an M5 Max it wins 1.3x at `MR = 8` but loses
 /// 1.3x at `MR = 4` against the scalar gather (see the PR).
