@@ -281,7 +281,7 @@ pub unsafe fn pack_lhs<T: Copy, const N: usize, const MR: usize, S: Simd>(
     // path gathers `MR` elements at stride `src_rs` for every `k`. Load `W` consecutive `k` of
     // `W` rows instead and transpose in registers. Selected at run time; the scalar path
     // below stays the fallback for every other stride pattern, element size and tail.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "std"))]
     if src_cs == 1
         && src_rs != 1
         && neon_pack::try_pack::<T, N, MR>(m, k, dst, src, src_rs, dst_stride)
@@ -299,10 +299,9 @@ pub unsafe fn pack_lhs<T: Copy, const N: usize, const MR: usize, S: Simd>(
 /// element the panels define. Padding lanes of a short last panel are not part of that promise: the
 /// scalar path zeroes them in some branches and leaves them unwritten in others, and the microkernel
 /// discards them.
-/// 8-byte elements (`f64`, `c32`) are left on the scalar path on purpose: a 2x2 transpose moves
-/// only two elements per vector, and measured on an M5 Max it wins 1.3x at `MR = 8` but loses
-/// 1.3x at `MR = 4` against the scalar gather (see the PR).
-#[cfg(target_arch = "aarch64")]
+/// 8-byte elements (`f64`, `c32`) stay on the scalar path: a 2x2 `u64` transpose variant tried
+/// during development did not win consistently (see the PR; that variant is not in the tree).
+#[cfg(all(target_arch = "aarch64", feature = "std"))]
 mod neon_pack {
     use core::arch::aarch64::*;
 
@@ -605,7 +604,7 @@ impl PackOperand<f64> for f32 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::simd::Scalar;
