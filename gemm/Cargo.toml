@@ -23,55 +23,63 @@ num-complex = { workspace = true, default-features = false }
 paste = { workspace = true }
 
 gemm-common = { package = "t4a-gemm-common", version = "0.20.1", default-features = false, path = "../gemm-common" }
-gemm-f32 = { package = "t4a-gemm-f32", version = "0.20.1", path = "../gemm-f32", default-features = false }
-gemm-f64 = { package = "t4a-gemm-f64", version = "0.20.1", path = "../gemm-f64", default-features = false }
-gemm-c32 = { package = "t4a-gemm-c32", version = "0.20.1", path = "../gemm-c32", default-features = false }
-gemm-c64 = { package = "t4a-gemm-c64", version = "0.20.1", path = "../gemm-c64", default-features = false }
+gemm-f32 = { package = "t4a-gemm-f32", version = "0.20.1", path = "../gemm-f32", default-features = false, optional = true }
+gemm-f64 = { package = "t4a-gemm-f64", version = "0.20.1", path = "../gemm-f64", default-features = false, optional = true }
+gemm-c32 = { package = "t4a-gemm-c32", version = "0.20.1", path = "../gemm-c32", default-features = false, optional = true }
+gemm-c64 = { package = "t4a-gemm-c64", version = "0.20.1", path = "../gemm-c64", default-features = false, optional = true }
 
 gemm-f16 = { package = "t4a-gemm-f16", version = "0.20.1", path = "../gemm-f16", default-features = false, optional = true }
 
 [features]
-default = ["std", "rayon", "f16", "apple-sme"]
+default = ["std", "rayon", "f16", "apple-sme", "f32", "f64", "c32", "c64"]
+# One feature per element type. Each pulls the matching `t4a-gemm-*` kernel crate and nothing
+# else, so a consumer that wants `f64` only (`default-features = false, features = ["f64"]`)
+# links no `t4a-gemm-f32` / `-c32` / `-c64` crate. A call with a type whose feature is off
+# panics, as a call with an unsupported type always did. `gemm_mixed*` needs `f64`.
+f32 = ["dep:gemm-f32"]
+f64 = ["dep:gemm-f64"]
+c32 = ["dep:gemm-c32"]
+c64 = ["dep:gemm-c64"]
 f16 = ["gemm-f16", "gemm-common/f16"]
 std = [
   "dyn-stack/std",
   "gemm-common/std",
-  "gemm-f32/std",
-  "gemm-f64/std",
-  "gemm-c32/std",
-  "gemm-c64/std",
+  "gemm-f32?/std",
+  "gemm-f64?/std",
+  "gemm-c32?/std",
+  "gemm-c64?/std",
   "gemm-f16?/std",
 ]
 apple-sme = [
   "gemm-common/apple-sme",
-  "gemm-f64/apple-sme",
-  "gemm-f32/apple-sme",
-  "gemm-c32/apple-sme",
-  "gemm-c64/apple-sme",
+  "gemm-f64?/apple-sme",
+  "gemm-f32?/apple-sme",
+  "gemm-c32?/apple-sme",
+  "gemm-c64?/apple-sme",
 ]
 x86-v4 = [
   "gemm-common/x86-v4",
-  "gemm-f32/x86-v4",
-  "gemm-f64/x86-v4",
-  "gemm-c32/x86-v4",
-  "gemm-c64/x86-v4",
+  "gemm-f32?/x86-v4",
+  "gemm-f64?/x86-v4",
+  "gemm-c32?/x86-v4",
+  "gemm-c64?/x86-v4",
   "gemm-f16?/x86-v4",
 ]
 experimental-apple-amx = [
     "gemm-common/experimental-apple-amx",
-    "gemm-f32/experimental-apple-amx",
-    "gemm-f64/experimental-apple-amx",
-    "gemm-c32/experimental-apple-amx",
-    "gemm-c64/experimental-apple-amx",
+    "gemm-f32?/experimental-apple-amx",
+    "gemm-f64?/experimental-apple-amx",
+    "gemm-c32?/experimental-apple-amx",
+    "gemm-c64?/experimental-apple-amx",
     "gemm-f16?/experimental-apple-amx",
 ]
 rayon = [
   "std",
   "gemm-common/rayon",
-  "gemm-f32/rayon",
-  "gemm-f64/rayon",
-  "gemm-c32/rayon",
-  "gemm-c64/rayon",
+  "gemm-f32?/rayon",
+  "gemm-f64?/rayon",
+  "gemm-c32?/rayon",
+  "gemm-c64?/rayon",
   "gemm-f16?/rayon",
 ]
 wasm-simd128-enable = ["gemm-common/wasm-simd128-enable"]
@@ -91,6 +99,19 @@ regex = "1.10.4"
 getrandom = { version = "0.2", features = ["js"] }
 
 
+[[test]]
+name = "mixed"
+required-features = ["f64"]
+
+[[test]]
+name = "with_stack"
+required-features = ["f32", "f64", "c32", "c64"]
+
+[[test]]
+name = "shape_independent_blocking"
+required-features = ["f32", "f64", "c32", "c64"]
+
 [[bench]]
 name = "bench"
 harness = false
+required-features = ["f32", "f64", "c32", "c64"]

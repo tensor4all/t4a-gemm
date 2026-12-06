@@ -5,10 +5,9 @@ mod gemm;
 
 #[cfg(feature = "f16")]
 pub use crate::gemm::f16;
-pub use crate::gemm::{
-    c32, c64, gemm, gemm_mixed, gemm_mixed_scratch, gemm_mixed_with_stack, gemm_scratch,
-    gemm_with_stack, MixedRealGemmToF64,
-};
+pub use crate::gemm::{c32, c64, gemm, gemm_scratch, gemm_with_stack};
+#[cfg(feature = "f64")]
+pub use crate::gemm::{gemm_mixed, gemm_mixed_scratch, gemm_mixed_with_stack, MixedRealGemmToF64};
 /// The `dyn-stack` version of [`gemm_with_stack`]'s `stack` and [`gemm_scratch`]'s result.
 pub use gemm_common::dyn_stack;
 pub use gemm_common::Parallelism;
@@ -30,6 +29,7 @@ mod tests {
     #[cfg(feature = "f16")]
     use num_traits::Float;
 
+    #[cfg(feature = "f64")]
     #[test]
     fn unsupported_mixed_pair_is_rejected_before_output() {
         let lhs = [1.0_f64];
@@ -180,6 +180,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "f32")]
     #[test]
     fn test_gemm_f32() {
         set_wasm_simd128(true);
@@ -293,6 +294,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "f64")]
     #[test]
     fn test_gemm_f64() {
         set_wasm_simd128(true);
@@ -406,6 +408,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c32")]
     #[test]
     fn test_gemm_cplx32() {
         let mut mnks = vec![];
@@ -528,6 +531,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c64")]
     #[test]
     fn test_gemm_cplx64() {
         let mut mnks = vec![];

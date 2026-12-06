@@ -28,3 +28,12 @@ jobs:
       - name: Linting check
         run: cargo clippy --all-targets
         continue-on-error: true
+
+      # An f64-only consumer must link no other per-dtype kernel crate (issue #32).
+      - name: f64-only build links no f32/c32/c64 kernel crate
+        run: |
+          cargo build -p t4a-gemm --no-default-features --features std,f64
+          if cargo tree -p t4a-gemm --no-default-features --features std,f64 --prefix none | grep -E 't4a-gemm-(f32|c32|c64) '; then
+            echo "an f64-only build links another per-dtype crate" >&2
+            exit 1
+          fi

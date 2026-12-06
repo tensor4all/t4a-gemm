@@ -9,6 +9,7 @@ pub type c64 = num_complex::Complex64;
 #[allow(non_camel_case_types)]
 pub type f16 = gemm_f16::f16;
 
+#[cfg(feature = "f64")]
 mod mixed_sealed {
     pub trait Sealed {}
     impl Sealed for (f32, f32) {}
@@ -35,12 +36,15 @@ mod mixed_sealed {
 /// fn accepts_supported_pair<T: MixedRealGemmToF64>() {}
 /// accepts_supported_pair::<(f64, f32)>();
 /// ```
+#[cfg(feature = "f64")]
 #[diagnostic::on_unimplemented(
     message = "unsupported mixed GEMM operand pair",
     note = "supported pairs are `f32 × f32 → f64` and `f32 × f64 → f64`; see `gemm_mixed` documentation"
 )]
 pub trait MixedRealGemmToF64: mixed_sealed::Sealed + Copy + Send + Sync + 'static {}
+#[cfg(feature = "f64")]
 impl MixedRealGemmToF64 for (f32, f32) {}
+#[cfg(feature = "f64")]
 impl MixedRealGemmToF64 for (f32, f64) {}
 
 unsafe fn gemm_dispatch<T: 'static>(
@@ -94,8 +98,9 @@ unsafe fn gemm_dispatch<T: 'static>(
         );
     }
 
+    #[cfg(feature = "f64")]
     if TypeId::of::<T>() == TypeId::of::<f64>() {
-        gemm_f64::gemm::f64::get_gemm_with_stack_fn()(
+        return gemm_f64::gemm::f64::get_gemm_with_stack_fn()(
             m,
             n,
             k,
@@ -116,9 +121,11 @@ unsafe fn gemm_dispatch<T: 'static>(
             false,
             parallelism,
             stack,
-        )
-    } else if TypeId::of::<T>() == TypeId::of::<f32>() {
-        gemm_f32::gemm::f32::get_gemm_with_stack_fn()(
+        );
+    }
+    #[cfg(feature = "f32")]
+    if TypeId::of::<T>() == TypeId::of::<f32>() {
+        return gemm_f32::gemm::f32::get_gemm_with_stack_fn()(
             m,
             n,
             k,
@@ -139,9 +146,11 @@ unsafe fn gemm_dispatch<T: 'static>(
             false,
             parallelism,
             stack,
-        )
-    } else if TypeId::of::<T>() == TypeId::of::<c64>() {
-        gemm_c64::gemm::f64::get_gemm_with_stack_fn()(
+        );
+    }
+    #[cfg(feature = "c64")]
+    if TypeId::of::<T>() == TypeId::of::<c64>() {
+        return gemm_c64::gemm::f64::get_gemm_with_stack_fn()(
             m,
             n,
             k,
@@ -162,9 +171,11 @@ unsafe fn gemm_dispatch<T: 'static>(
             conj_rhs,
             parallelism,
             stack,
-        )
-    } else if TypeId::of::<T>() == TypeId::of::<c32>() {
-        gemm_c32::gemm::f32::get_gemm_with_stack_fn()(
+        );
+    }
+    #[cfg(feature = "c32")]
+    if TypeId::of::<T>() == TypeId::of::<c32>() {
+        return gemm_c32::gemm::f32::get_gemm_with_stack_fn()(
             m,
             n,
             k,
@@ -185,10 +196,10 @@ unsafe fn gemm_dispatch<T: 'static>(
             conj_rhs,
             parallelism,
             stack,
-        )
-    } else {
-        panic!();
+        );
     }
+    let _ = (&stack, alpha, beta, conj_dst, conj_lhs, conj_rhs);
+    panic!("gemm supports f32, f64, c32 and c64 (and f16), each only when its feature is enabled");
 }
 
 /// dst := alpha×dst + beta×lhs×rhs
@@ -269,18 +280,27 @@ pub fn gemm_scratch<T: 'static>(
         return dyn_stack::StackReq::EMPTY;
     }
     let _ = parallelism;
-    let one = |m, n| {
+    let one = |m: usize, n: usize| -> dyn_stack::StackReq {
+        #[cfg(feature = "f64")]
         if TypeId::of::<T>() == TypeId::of::<f64>() {
-            gemm_f64::gemm::f64::gemm_scratch(m, n, k)
-        } else if TypeId::of::<T>() == TypeId::of::<f32>() {
-            gemm_f32::gemm::f32::gemm_scratch(m, n, k)
-        } else if TypeId::of::<T>() == TypeId::of::<c64>() {
-            gemm_c64::gemm::f64::gemm_scratch(m, n, k)
-        } else if TypeId::of::<T>() == TypeId::of::<c32>() {
-            gemm_c32::gemm::f32::gemm_scratch(m, n, k)
-        } else {
-            panic!("gemm_scratch supports f32, f64, c32 and c64");
+            return gemm_f64::gemm::f64::gemm_scratch(m, n, k);
         }
+        #[cfg(feature = "f32")]
+        if TypeId::of::<T>() == TypeId::of::<f32>() {
+            return gemm_f32::gemm::f32::gemm_scratch(m, n, k);
+        }
+        #[cfg(feature = "c64")]
+        if TypeId::of::<T>() == TypeId::of::<c64>() {
+            return gemm_c64::gemm::f64::gemm_scratch(m, n, k);
+        }
+        #[cfg(feature = "c32")]
+        if TypeId::of::<T>() == TypeId::of::<c32>() {
+            return gemm_c32::gemm::f32::gemm_scratch(m, n, k);
+        }
+        let _ = (m, n, k);
+        panic!(
+            "gemm_scratch supports f32, f64, c32 and c64, each only when its feature is enabled"
+        );
     };
     // `gemm` transposes the product when `dst` is closer to row-major
     one(m, n).or(one(n, m))
@@ -454,6 +474,7 @@ unsafe fn gemm_imp<T: 'static>(
     )
 }
 
+#[cfg(feature = "f64")]
 /// `dst := alpha * dst + beta * lhs * rhs` for the sealed real input pairs in
 /// [`MixedRealGemmToF64`]. Inputs are converted exactly into packed `f64` panels, and products and
 /// partial sums use `f64`. With `read_dst == false`, old destination values are not read and
@@ -530,6 +551,7 @@ pub unsafe fn gemm_mixed<Lhs, Rhs>(
     .expect("the sealed mixed GEMM type pair must be supported")
 }
 
+#[cfg(feature = "f64")]
 /// An upper bound on the packed `f64` scratch [`gemm_mixed_with_stack`] needs for an
 /// `m x n x k` product with `parallelism`, whichever supported kernel is selected. The bound
 /// assumes both operands are packed and does not depend on strides. It is empty for empty
@@ -562,6 +584,7 @@ where
     gemm_f64::gemm::f64::mixed::gemm_scratch(m, n, k)
 }
 
+#[cfg(feature = "f64")]
 /// [`gemm_mixed`], with packed `f64` storage taken from `stack` for `Parallelism::None`.
 /// With a stack sized by [`gemm_mixed_scratch`], the call allocates no per-call working memory
 /// after process-wide kernel and cache initialization. The first mixed call may allocate for that
@@ -644,9 +667,11 @@ pub unsafe fn gemm_mixed_with_stack<Lhs, Rhs>(
     .expect("the sealed mixed GEMM type pair must be supported")
 }
 
+#[cfg(feature = "f64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UnsupportedMixedGemm;
 
+#[cfg(feature = "f64")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn gemm_mixed_imp<Lhs: 'static, Rhs: 'static>(
     m: usize,
