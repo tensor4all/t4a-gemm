@@ -7,7 +7,7 @@ mod gemm;
 pub use crate::gemm::f16;
 pub use crate::gemm::{
     c32, c64, gemm, gemm_mixed, gemm_mixed_scratch, gemm_mixed_with_stack, gemm_scratch,
-    gemm_with_stack, MixedRealGemmToF64,
+    gemm_scratch_bound, gemm_with_stack, MixedRealGemmToF64,
 };
 /// The `dyn-stack` version of [`gemm_with_stack`]'s `stack` and [`gemm_scratch`]'s result.
 pub use gemm_common::dyn_stack;

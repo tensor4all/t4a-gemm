@@ -665,7 +665,15 @@ pub fn kernel_kc(k: usize, mr: usize, nr: usize, sizeof: usize) -> usize {
     if k == 0 {
         return 0;
     }
+    let auto_kc = kernel_kc_cap(mr, nr, sizeof).min(k);
+    let k_iter = k.msrv_div_ceil(auto_kc);
+    k.msrv_div_ceil(k_iter)
+}
 
+/// The largest `kc` that [`kernel_kc`] returns for any `k`, with register blocks of `mr x nr`
+/// and elements of `sizeof` bytes: `kernel_kc(k, ..)` is at most `min(k, kernel_kc_cap(..))`.
+/// It depends on the kernel and the caches only.
+pub fn kernel_kc_cap(mr: usize, nr: usize, sizeof: usize) -> usize {
     let info = *CACHE_INFO;
 
     let l1_cache_bytes = info[0].cache_bytes.max(32 * 1024);
@@ -714,12 +722,9 @@ pub fn kernel_kc(k: usize, mr: usize, nr: usize, sizeof: usize) -> usize {
     } else {
         l2_cache_bytes / (sizeof * (8 * mr + nr))
     };
-    let auto_kc = (kc_0 * kc_multiplier.next_power_of_two())
+    (kc_0 * kc_multiplier.next_power_of_two())
         .max(512)
         .max(kc_l2)
-        .min(k);
-    let k_iter = k.msrv_div_ceil(auto_kc);
-    k.msrv_div_ceil(k_iter)
 }
 
 pub fn kernel_params(

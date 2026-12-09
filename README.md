@@ -15,7 +15,8 @@ Changes 1, 2, 3 and 5 apply on every target, not only on Apple Silicon:
 
 ### 1. A larger `kc` on every target
 
-`kernel_kc` (`gemm-common/src/cache.rs:664-723`), which `kernel_params` calls,
+`kernel_kc` (`gemm-common/src/cache.rs:664-728`, with its `k`-independent part in
+`kernel_kc_cap`), which `kernel_params` calls,
 chooses how deep each `k` block is. Upstream takes `kc` from an L1 set-conflict formula with a floor of
 512. The fork also raises it to `l2_cache_bytes / (sizeof * (8 * mr + nr))`, the
 largest depth at which one `A` macropanel (at most `8 * mr` rows) and one `B`
@@ -131,8 +132,17 @@ nothing, a thread's first call and products larger than L2 included.
   `k == 0`, a matrix-vector product, some small products) does not look at the stack.
 - `gemm` re-exports `dyn_stack` (`gemm::dyn_stack`), the version of `MemStack` and
   `StackReq` the two functions use.
+- `gemm::gemm_scratch_bound::<T>(m, n, k, parallelism)` is an upper bound on `gemm_scratch`
+  that is monotone in `m`, `n` and `k` and symmetric in `m` and `n`, computed in O(1) without
+  the blocking. `gemm_scratch` itself is not monotone (the blocking changes branch above
+  `64 x 64`, `mc` falls as `kc` rises, and `kernel_kc` cuts `k` into equal chunks: on an Apple
+  M1 Pro, `f64` `1 x 64 x 8193` asks for 8.5 MB and `1 x 65 x 8193` for 4.7 MB), so a caller
+  that sizes one stack for many products from the largest of them takes the bound. Each buffer
+  is taken at `min(k, kernel_kc_cap)` times the rounded-up `m` or `n`, and capped by the
+  largest value the blocking can choose for it, so the bound has a maximum, its value at
+  `usize::MAX` in every dimension. Tests: `gemm/tests/scratch_bound.rs`.
 - `Parallelism::Rayon`: `gemm_with_stack` is `gemm`, with the thread-local buffers of every
-  worker, and `gemm_scratch` is empty. `f16` is not supported (its kernels allocate their own
+  worker, and `gemm_scratch` and `gemm_scratch_bound` are empty. `f16` is not supported (its kernels allocate their own
   buffers), and both functions panic for it.
 - Why: colmat-next-rs's matrix product promises "allocates nothing beyond the stack you pass,
   from the first call" (tensor4all/colmat-next-rs#23), and runs its own threads with one
@@ -160,10 +170,12 @@ nothing, a thread's first call and products larger than L2 included.
   `gemm_common::cache::HasAppleSme` (Apple `aarch64` with `apple-sme` only).
 - `gemm_c32::microkernel` and `gemm_c64::microkernel` are `pub`; upstream keeps
   them private (`f32`/`f64` were already `pub`).
-- `gemm::gemm_scratch`, `gemm::gemm_with_stack` and `gemm::dyn_stack` (change 5); in `gemm-common`,
-  `gemm::gemm_basic_generic_with_stack`, `gemm::gemm_scratch_generic` and the re-export of
-  `dyn_stack`; in each `gemm_def!`/`gemm_cplx_def!` module, `get_gemm_with_stack_fn` and
-  `gemm_scratch` next to `get_gemm_fn`, whose type is unchanged.
+- `gemm::gemm_scratch`, `gemm::gemm_scratch_bound`, `gemm::gemm_with_stack` and
+  `gemm::dyn_stack` (change 5); in `gemm-common`, `gemm::gemm_basic_generic_with_stack`,
+  `gemm::gemm_scratch_generic`, `gemm::gemm_scratch_bound_generic`, `cache::kernel_kc_cap`
+  and the re-export of `dyn_stack`; in each `gemm_def!`/`gemm_cplx_def!` module,
+  `get_gemm_with_stack_fn`, `gemm_scratch` and `gemm_scratch_bound` next to `get_gemm_fn`,
+  whose type is unchanged.
 - `gemm::MixedRealGemmToF64`, `gemm::gemm_mixed`, `gemm::gemm_mixed_scratch` and
   `gemm::gemm_mixed_with_stack` (change 7).
 
