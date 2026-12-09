@@ -377,6 +377,59 @@ pub fn gemm_scratch_generic<T, const MR: usize, const NR: usize>(
         .and(StackReq::new_aligned::<T>(packed_lhs, CACHELINE_ALIGN))
 }
 
+/// `x` rounded up to a multiple of `r`, saturating instead of overflowing; monotone in `x`.
+#[inline(always)]
+fn round_up_sat(x: usize, r: usize) -> usize {
+    x.saturating_add(r - 1) / r * r
+}
+
+/// An upper bound on [`gemm_scratch_generic::<T, MR, NR>(m, n, k)`](gemm_scratch_generic) that
+/// is monotone in `m`, `n` and `k` and is computed without the blocking (O(1), no
+/// `kernel_params`).
+///
+/// [`gemm_scratch_generic`] is not monotone: `block_params` takes another branch above
+/// `m, n <= 64`, `mc` falls as `kc` rises, and `kernel_kc` cuts `k` into chunks of equal size.
+/// A caller that sizes one stack for several products, or a whole factorization, from its
+/// largest product needs a bound that grows with the shape. This one takes each of the three
+/// buffers at its largest:
+///
+/// - `kc <= min(k, KC)`, with `KC` = [`kernel_kc_cap`](crate::cache::kernel_kc_cap);
+/// - the packed rhs, `kc * nc` elements with `nc <= ceil(n / NR) * NR`, is at most
+///   `min(k, KC) * ceil(n / NR) * NR`, and never more than the largest `kc * nc` the blocking
+///   chooses (`KC * max(ceil(64 / NR) * NR, 128 * NR)`, or the L3 size when it is larger);
+/// - each lhs buffer is at most `min(k, KC) * ceil(m / MR) * MR`, and never more than
+///   `KC * max(ceil(64 / MR) * MR, 16 * MR)` (`m <= 64` on the small-size branch, and
+///   `mc <= 8 * MR` on the other).
+///
+/// Each part is monotone, so the sum is; the caps make its value at `usize::MAX` in every
+/// dimension the largest value it takes, a constant of `T`, the kernel and the host's caches.
+///
+/// `kc_cap` is [`kernel_kc_cap(MR, NR, size_of::<T>())`](crate::cache::kernel_kc_cap), passed in so that a
+/// caller can compute it once (the modules of `gemm_def!` and `gemm_cplx_def!` keep it in a
+/// static); with it the bound is a few multiplications.
+pub fn gemm_scratch_bound_generic<T, const MR: usize, const NR: usize>(
+    kc_cap: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> StackReq {
+    if m == 0 || n == 0 || k == 0 {
+        return StackReq::EMPTY;
+    }
+    let sizeof = core::mem::size_of::<T>();
+    let kc = kc_cap.min(k);
+    let l3 = CACHE_INFO[2].cache_bytes / sizeof;
+    let rhs_cap = kc_cap
+        .saturating_mul(round_up_sat(64, NR).max(128 * NR))
+        .max(l3);
+    let lhs_cap = kc_cap.saturating_mul(round_up_sat(64, MR).max(16 * MR));
+    let rhs = kc.saturating_mul(round_up_sat(n, NR)).min(rhs_cap);
+    let lhs = kc.saturating_mul(round_up_sat(m, MR)).min(lhs_cap);
+    StackReq::new_aligned::<T>(rhs, CACHELINE_ALIGN)
+        .and(StackReq::new_aligned::<T>(lhs, CACHELINE_ALIGN))
+        .and(StackReq::new_aligned::<T>(lhs, CACHELINE_ALIGN))
+}
+
 #[inline(always)]
 pub unsafe fn gemm_basic_generic<
     S: MixedSimd<T, T, T, T>,
@@ -1377,6 +1430,20 @@ macro_rules! __inject_mod {
             pub fn gemm_scratch(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
                 $crate::gemm::gemm_scratch_generic::<$ty, { MR_DIV_N * N }, NR>(m, n, k)
             }
+
+            /// A bound on [`gemm_scratch`] that is monotone in `m`, `n` and `k`.
+            pub fn gemm_scratch_bound(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
+                const MR: usize = MR_DIV_N * N;
+                // `kernel_kc_cap` is at least 512, so 0 means not computed yet
+                static KC_CAP: ::core::sync::atomic::AtomicUsize =
+                    ::core::sync::atomic::AtomicUsize::new(0);
+                let mut kc_cap = KC_CAP.load(::core::sync::atomic::Ordering::Relaxed);
+                if kc_cap == 0 {
+                    kc_cap = $crate::cache::kernel_kc_cap(MR, NR, ::core::mem::size_of::<$ty>());
+                    KC_CAP.store(kc_cap, ::core::sync::atomic::Ordering::Relaxed);
+                }
+                $crate::gemm::gemm_scratch_bound_generic::<$ty, MR, NR>(kc_cap, m, n, k)
+            }
         }
     };
 }
@@ -1494,6 +1561,24 @@ macro_rules! __inject_mod_cplx {
                 /// An upper bound on the stack `gemm_basic_cplx` takes for `Parallelism::None`.
                 pub fn gemm_scratch(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
                     $crate::gemm::gemm_scratch_generic::<num_complex::Complex<T>, { CPLX_MR_DIV_N * N }, CPLX_NR>(m, n, k)
+                }
+
+                /// A bound on [`gemm_scratch`] that is monotone in `m`, `n` and `k`.
+                pub fn gemm_scratch_bound(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
+                    const MR: usize = CPLX_MR_DIV_N * N;
+                    // `kernel_kc_cap` is at least 512, so 0 means not computed yet
+                    static KC_CAP: ::core::sync::atomic::AtomicUsize =
+                        ::core::sync::atomic::AtomicUsize::new(0);
+                    let mut kc_cap = KC_CAP.load(::core::sync::atomic::Ordering::Relaxed);
+                    if kc_cap == 0 {
+                        kc_cap = $crate::cache::kernel_kc_cap(
+                            MR,
+                            CPLX_NR,
+                            ::core::mem::size_of::<num_complex::Complex<T>>(),
+                        );
+                        KC_CAP.store(kc_cap, ::core::sync::atomic::Ordering::Relaxed);
+                    }
+                    $crate::gemm::gemm_scratch_bound_generic::<num_complex::Complex<T>, MR, CPLX_NR>(kc_cap, m, n, k)
                 }
             }
         }
@@ -1876,6 +1961,42 @@ macro_rules! gemm_def {
             req
         }
 
+        /// A bound on [`gemm_scratch`] that is monotone in `m`, `n` and `k`: the largest
+        /// monotone bound of the kernels compiled for this target.
+        pub fn gemm_scratch_bound(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
+            #[allow(unused_mut)]
+            let mut req = scalar::gemm_scratch_bound(m, n, k);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                req = req.or(fma::gemm_scratch_bound(m, n, k));
+            }
+            #[cfg(all(feature = "x86-v4", any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                req = req.or(avx512f::gemm_scratch_bound(m, n, k));
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                req = req.or(neon::gemm_scratch_bound(m, n, k));
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_vendor = "apple",
+                feature = "apple-sme"
+            ))]
+            {
+                req = req.or(sme::gemm_scratch_bound(m, n, k));
+            }
+            #[cfg(all(target_arch = "aarch64", feature = "experimental-apple-amx"))]
+            {
+                req = req.or(amx::gemm_scratch_bound(m, n, k));
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                req = req.or(simd128::gemm_scratch_bound(m, n, k));
+            }
+            req
+        }
+
         $crate::__inject_mod!(scalar, $ty, 1, Scalar, false);
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2021,6 +2142,34 @@ macro_rules! gemm_cplx_def {
             #[cfg(all(feature = "x86-v4", any(target_arch = "x86", target_arch = "x86_64")))]
             {
                 req = req.or(avx512f_cplx::gemm_scratch(m, n, k));
+            }
+            req
+        }
+
+        /// A bound on [`gemm_scratch`] that is monotone in `m`, `n` and `k`: the largest
+        /// monotone bound of the kernels compiled for this target.
+        pub fn gemm_scratch_bound(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
+            #[allow(unused_mut)]
+            let mut req = scalar_cplx::gemm_scratch_bound(m, n, k);
+            #[cfg(target_arch = "aarch64")]
+            {
+                req = req.or(neonfcma::gemm_scratch_bound(m, n, k));
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_vendor = "apple",
+                feature = "apple-sme"
+            ))]
+            {
+                req = req.or(sme::gemm_scratch_bound(m, n, k));
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                req = req.or(fma_cplx::gemm_scratch_bound(m, n, k));
+            }
+            #[cfg(all(feature = "x86-v4", any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                req = req.or(avx512f_cplx::gemm_scratch_bound(m, n, k));
             }
             req
         }

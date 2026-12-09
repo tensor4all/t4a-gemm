@@ -286,6 +286,56 @@ pub fn gemm_scratch<T: 'static>(
     one(m, n).or(one(n, m))
 }
 
+/// An upper bound on [`gemm_scratch::<T>(m, n, k, parallelism)`](gemm_scratch) that is monotone
+/// in `m`, `n` and `k` and symmetric in `m` and `n`, computed in O(1) without the blocking.
+///
+/// [`gemm_scratch`] is exact for one call but does not grow with the shape: a larger product
+/// may need less (the blocking changes branch above `64 x 64`, and the row block `mc` falls as
+/// the depth block `kc` rises). A caller that sizes one stack for many products from the
+/// largest of them uses this instead: for every `m' <= m`, `n' <= n` and `k' <= k`,
+/// `gemm_scratch_bound::<T>(m, n, k, ..)` holds `gemm_scratch::<T>(m', n', k', ..)`.
+///
+/// It is capped by a constant of `T` and the host's caches, which is its value at
+/// `(usize::MAX, usize::MAX, usize::MAX)`. It is empty for `Parallelism::Rayon`, as
+/// [`gemm_scratch`] is.
+///
+/// ```
+/// use gemm::{Parallelism, gemm_scratch, gemm_scratch_bound};
+/// let exact = gemm_scratch::<f64>(48, 40, 300, Parallelism::None);
+/// let bound = gemm_scratch_bound::<f64>(64, 64, 512, Parallelism::None);
+/// assert!(bound.size_bytes() >= exact.size_bytes());
+/// ```
+///
+/// # Panics
+///
+/// Panics if `T` is not `f32`, `f64`, `gemm::c32`, or `gemm::c64`.
+pub fn gemm_scratch_bound<T: 'static>(
+    m: usize,
+    n: usize,
+    k: usize,
+    parallelism: Parallelism,
+) -> dyn_stack::StackReq {
+    #[cfg(feature = "rayon")]
+    if let Parallelism::Rayon(_) = parallelism {
+        return dyn_stack::StackReq::EMPTY;
+    }
+    let _ = parallelism;
+    let one = |m, n| {
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            gemm_f64::gemm::f64::gemm_scratch_bound(m, n, k)
+        } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+            gemm_f32::gemm::f32::gemm_scratch_bound(m, n, k)
+        } else if TypeId::of::<T>() == TypeId::of::<c64>() {
+            gemm_c64::gemm::f64::gemm_scratch_bound(m, n, k)
+        } else if TypeId::of::<T>() == TypeId::of::<c32>() {
+            gemm_c32::gemm::f32::gemm_scratch_bound(m, n, k)
+        } else {
+            panic!("gemm_scratch_bound supports f32, f64, c32 and c64");
+        }
+    };
+    one(m, n).or(one(n, m))
+}
+
 /// [`gemm`], with its working memory taken from `stack` for `Parallelism::None`: the call
 /// neither touches the thread-local buffers of `gemm-common` nor allocates, from a thread's
 /// first call on, provided `stack` holds [`gemm_scratch::<T>(m, n, k,
