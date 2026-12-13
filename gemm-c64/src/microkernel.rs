@@ -752,6 +752,7 @@ pub mod sme {
                 add     x2, x2, x4
                 subs    x0, x0, #1
                 b.ne    1b
+            Lt4a_gemm_c64_sme_drain:
                 // spill: x5 walks the real parts, x6 the imaginary parts, x8 the
                 // 64 byte column stride, w12 the tile column, x10 counts the 8 columns
                 mov     x8, #64
@@ -789,6 +790,62 @@ pub mod sme {
                 b.ne    23b
                 smstop
                 ret
+
+            // Half-height variant for a row panel of `m <= 4` rows: same arguments
+            // and the same accumulator layout, but it loads lhs rows `0..4` only
+            // (`z1`, rows `4..8`, is zero). The driver reads a column-major lhs in
+            // place whenever the row panel is a multiple of `N = 4`, so for `m == 4`
+            // the rows `4..8` the full kernel loads are past the end of the panel,
+            // and on the last column past the end of the caller's buffer. Placed
+            // after the full kernel so that the full kernel's code is unchanged; it
+            // rejoins it for the spill.
+            .globl  _t4a_gemm_c64_sme_ukr_half
+            .p2align 4
+            _t4a_gemm_c64_sme_ukr_half:
+                smstart
+                // p2 = all true iff conj(lhs), p3 = all true iff conj(rhs)
+                pfalse  p2.b
+                pfalse  p3.b
+                tbz     w7, #0, 10f
+                ptrue   p2.d
+            10:
+                tbz     w7, #1, 11f
+                ptrue   p3.d
+            11:
+                zero    {{za}}
+                ptrue   p0.d
+                ptrue   p1.d
+                mov     z1.d, #0              // lhs rows 4..8: absent
+            1:
+                ldr     z0, [x1]
+                ldr     z4, [x2]
+                ldr     z5, [x2, #1, mul vl]
+                uzp1    z2.d, z0.d, z1.d        // Lr: real part of rows 0-7
+                uzp2    z3.d, z0.d, z1.d        // Li: imaginary part of rows 0-7
+                uzp1    z6.d, z4.d, z5.d        // Rr: real part of columns 0-7
+                uzp2    z7.d, z4.d, z5.d        // Ri: imaginary part of columns 0-7
+                fneg    z3.d, p2/m, z3.d        // conj(lhs)
+                fneg    z7.d, p3/m, z7.d        // conj(rhs)
+                fneg    z16.d, p1/m, z7.d       // -Ri
+                fmopa   za0.d, p0/m, p1/m, z2.d, z6.d   // Re += Lr * Rr
+                fmopa   za0.d, p0/m, p1/m, z3.d, z16.d  // Re += Li * -Ri
+                fmopa   za1.d, p0/m, p1/m, z2.d, z7.d   // Im += Lr * Ri
+                fmopa   za1.d, p0/m, p1/m, z3.d, z6.d   // Im += Li * Rr
+                ldr     z4, [x2, #2, mul vl]
+                ldr     z5, [x2, #3, mul vl]
+                uzp1    z6.d, z4.d, z5.d        // Rr: columns 8-15
+                uzp2    z7.d, z4.d, z5.d        // Ri: columns 8-15
+                fneg    z7.d, p3/m, z7.d
+                fneg    z16.d, p1/m, z7.d
+                fmopa   za2.d, p0/m, p1/m, z2.d, z6.d
+                fmopa   za2.d, p0/m, p1/m, z3.d, z16.d
+                fmopa   za3.d, p0/m, p1/m, z2.d, z7.d
+                fmopa   za3.d, p0/m, p1/m, z3.d, z6.d
+                add     x1, x1, x3
+                add     x2, x2, x4
+                subs    x0, x0, #1
+                b.ne    1b
+                b       Lt4a_gemm_c64_sme_drain
             "#
         );
 
@@ -805,14 +862,31 @@ pub mod sme {
                 accum_im: *mut f64,
                 conj: usize,
             );
+
+            /// [`t4a_gemm_c64_sme_ukr`] for `m <= N`: reads lhs rows `0..N` only.
+            fn t4a_gemm_c64_sme_ukr_half(
+                k: usize,
+                lhs: *const T,
+                rhs: *const T,
+                lhs_step: usize,
+                rhs_step: usize,
+                accum_re: *mut f64,
+                accum_im: *mut f64,
+                conj: usize,
+            );
         }
 
         /// `dst := alpha * dst + beta * (lhs * rhs)` for a `MR x NR` complex block.
         ///
         /// `n` may be anything in `1..=NR` and `m` anything in `1..=MR`; the
-        /// dispatcher only passes the trailing partial panels and `pack_operands`
-        /// zero-fills the padding, so the accumulators of the unused rows/columns are
-        /// computed and spilled but never read back.
+        /// dispatcher only passes the trailing partial panels, so the accumulators of
+        /// the unused rows/columns are computed and spilled but never read back.
+        ///
+        /// The rhs is always packed (`requires_packed_rhs`), so its padding columns
+        /// are zero-filled and safe to load. The lhs is not: the blocked driver reads
+        /// a column-major lhs in place when the row panel is a multiple of `N = 4`,
+        /// so only rows `0..ceil(m / N) * N` are guaranteed to exist, and `m <= N`
+        /// takes the half-height kernel that loads rows `0..N` only.
         pub unsafe fn ukernel(
             m: usize,
             n: usize,
@@ -841,32 +915,44 @@ pub mod sme {
             // `z0`-`z7` and `z16` are clobbered by the callee, which the caller may
             // be using for `alpha`/`beta` (`v0`-`v7` are volatile, `v16`/`z16` is
             // spelled out because it is not part of `clobber_abi("C")`).
-            core::arch::asm!(
-                "bl {ukr}",
-                ukr = sym t4a_gemm_c64_sme_ukr,
-                inlateout("x0") k => _,
-                in("x1") packed_lhs,
-                in("x2") packed_rhs,
-                in("x3") (lhs_cs * core::mem::size_of::<T>() as isize) as usize,
-                in("x4") (rhs_rs * core::mem::size_of::<T>() as isize) as usize,
-                in("x5") accum_re.as_mut_ptr(),
-                in("x6") accum_im.as_mut_ptr(),
-                in("x7") (conj_lhs as usize) | ((conj_rhs as usize) << 1),
-                out("z0") _,
-                out("z1") _,
-                out("z2") _,
-                out("z3") _,
-                out("z4") _,
-                out("z5") _,
-                out("z6") _,
-                out("z7") _,
-                out("z16") _,
-                out("p0") _,
-                out("p1") _,
-                out("p2") _,
-                out("p3") _,
-                clobber_abi("C"),
-            );
+            macro_rules! call {
+                ($ukr:ident) => {
+                    core::arch::asm!(
+                        "bl {ukr}",
+                        ukr = sym $ukr,
+                        inlateout("x0") k => _,
+                        in("x1") packed_lhs,
+                        in("x2") packed_rhs,
+                        in("x3") (lhs_cs * core::mem::size_of::<T>() as isize) as usize,
+                        in("x4") (rhs_rs * core::mem::size_of::<T>() as isize) as usize,
+                        in("x5") accum_re.as_mut_ptr(),
+                        in("x6") accum_im.as_mut_ptr(),
+                        in("x7") (conj_lhs as usize) | ((conj_rhs as usize) << 1),
+                        out("z0") _,
+                        out("z1") _,
+                        out("z2") _,
+                        out("z3") _,
+                        out("z4") _,
+                        out("z5") _,
+                        out("z6") _,
+                        out("z7") _,
+                        out("z16") _,
+                        out("p0") _,
+                        out("p1") _,
+                        out("p2") _,
+                        out("p3") _,
+                        clobber_abi("C"),
+                    )
+                };
+            }
+            // Only lhs rows `0..ceil(m / N) * N` are guaranteed to exist (see the
+            // half-height kernel), so a panel of at most `N` rows must not take the
+            // full kernel, which loads `MR = 2 * N` rows per `k` step.
+            if m <= N {
+                call!(t4a_gemm_c64_sme_ukr_half);
+            } else {
+                call!(t4a_gemm_c64_sme_ukr);
+            }
 
             // dst := alpha * dst + beta * accum
             for j in 0..n {

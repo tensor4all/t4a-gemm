@@ -554,6 +554,7 @@ pub mod sme {
                 add     x2, x2, x4
                 subs    x0, x0, #1
                 b.ne    1b
+            Lt4a_gemm_f64_sme_drain:
                 // x9 selects the epilogue: `0` the Rust side does it, `1` the
                 // fused vector epilogue for a `dst` whose rows are contiguous
                 // (column major), `2` the fused epilogue for a `dst` whose
@@ -840,6 +841,34 @@ pub mod sme {
             9:
                 smstop
                 ret
+
+            // Half-height variant for a row panel of `m <= 8` rows: same arguments
+            // and the same accumulator layout, but it loads lhs rows `0..8` only.
+            // The driver reads a column-major lhs in place whenever the row panel
+            // is a multiple of 8, so for `m == 8` the rows `8..16` the full kernel
+            // loads are past the end of the panel, and on the last column past the
+            // end of the caller's buffer. `za2`/`za3` (rows `8..16`) stay zero; they
+            // are spilled but never read back. Placed after the full kernel so that
+            // the full kernel's code is unchanged; it rejoins it for the drain.
+            .globl  _t4a_gemm_f64_sme_ukr_half
+            .p2align 4
+            _t4a_gemm_f64_sme_ukr_half:
+                smstart
+                zero    {{za}}
+                ptrue   p0.d
+                ptrue   p1.d
+                mov     x17, x5
+            1:
+                ldr     z0, [x1]                // A rows 0..8
+                ldr     z2, [x2]                // B cols 0..8
+                ldr     z3, [x2, #1, mul vl]    // B cols 8..16
+                fmopa   za0.d, p0/m, p1/m, z0.d, z2.d
+                fmopa   za1.d, p0/m, p1/m, z0.d, z3.d
+                add     x1, x1, x3
+                add     x2, x2, x4
+                subs    x0, x0, #1
+                b.ne    1b
+                b       Lt4a_gemm_f64_sme_drain
             "#
         );
 
@@ -860,14 +889,35 @@ pub mod sme {
                 alpha: u64,
                 beta: u64,
             );
+
+            /// [`t4a_gemm_f64_sme_ukr`] for `m <= 8`: reads lhs rows `0..8` only.
+            fn t4a_gemm_f64_sme_ukr_half(
+                k: usize,
+                lhs: *const T,
+                rhs: *const T,
+                lhs_step: usize,
+                rhs_step: usize,
+                accum: *mut T,
+                dst: *mut T,
+                dst_cs: usize,
+                alpha_status: usize,
+                fused: usize,
+                alpha: u64,
+                beta: u64,
+            );
         }
 
         /// `dst := alpha * dst + beta * (lhs * rhs)` for a `MR x NR` block.
         ///
         /// `n` may be anything in `1..=NR` and `m` anything in `1..=MR`; the
-        /// dispatcher only passes the trailing partial panels and `pack_operands`
-        /// zero-fills the padding, so the accumulators of the unused rows/columns are
-        /// computed and spilled but never read back.
+        /// dispatcher only passes the trailing partial panels, so the accumulators of
+        /// the unused rows/columns are computed and spilled but never read back.
+        ///
+        /// The rhs is always packed (`requires_packed_rhs`), so its padding columns
+        /// are zero-filled and safe to load. The lhs is not: the blocked driver reads
+        /// a column-major lhs in place when the row panel is a multiple of `N = 8`,
+        /// so only rows `0..ceil(m / N) * N` are guaranteed to exist, and `m <= N`
+        /// takes the half-height kernel that loads rows `0..N` only.
         pub unsafe fn ukernel(
             m: usize,
             n: usize,
@@ -914,41 +964,53 @@ pub mod sme {
             // through `asm!` with an explicit clobber list instead of a plain
             // `extern "C"` call. `alpha`/`beta` travel as bit patterns in `x10`/`x11`
             // because `z0` is both a clobber and the register the broadcast reads.
-            core::arch::asm!(
-                "bl {ukr}",
-                ukr = sym t4a_gemm_f64_sme_ukr,
-                inlateout("x0") k => _,
-                in("x1") packed_lhs,
-                in("x2") packed_rhs,
-                in("x3") (lhs_cs * core::mem::size_of::<T>() as isize) as usize,
-                in("x4") (rhs_rs * core::mem::size_of::<T>() as isize) as usize,
-                in("x5") accum.as_mut_ptr(),
-                in("x6") dst,
-                in("x7") (dst_cs * core::mem::size_of::<T>() as isize) as usize,
-                in("x8") alpha_status as usize,
-                in("x9") epilogue as usize,
-                in("x10") alpha.to_bits(),
-                in("x11") beta.to_bits(),
-                in("x12") (dst_rs * core::mem::size_of::<T>() as isize) as usize,
-                out("z0") _,
-                out("z1") _,
-                out("z2") _,
-                out("z3") _,
-                out("z4") _,
-                out("z5") _,
-                out("z6") _,
-                out("z7") _,
-                out("z8") _,
-                out("z9") _,
-                out("z10") _,
-                out("z11") _,
-                out("z14") _,
-                out("z15") _,
-                out("p0") _,
-                out("p1") _,
-                out("p4") _,
-                clobber_abi("C"),
-            );
+            macro_rules! call {
+                ($ukr:ident) => {
+                    core::arch::asm!(
+                        "bl {ukr}",
+                        ukr = sym $ukr,
+                        inlateout("x0") k => _,
+                        in("x1") packed_lhs,
+                        in("x2") packed_rhs,
+                        in("x3") (lhs_cs * core::mem::size_of::<T>() as isize) as usize,
+                        in("x4") (rhs_rs * core::mem::size_of::<T>() as isize) as usize,
+                        in("x5") accum.as_mut_ptr(),
+                        in("x6") dst,
+                        in("x7") (dst_cs * core::mem::size_of::<T>() as isize) as usize,
+                        in("x8") alpha_status as usize,
+                        in("x9") epilogue as usize,
+                        in("x10") alpha.to_bits(),
+                        in("x11") beta.to_bits(),
+                        in("x12") (dst_rs * core::mem::size_of::<T>() as isize) as usize,
+                        out("z0") _,
+                        out("z1") _,
+                        out("z2") _,
+                        out("z3") _,
+                        out("z4") _,
+                        out("z5") _,
+                        out("z6") _,
+                        out("z7") _,
+                        out("z8") _,
+                        out("z9") _,
+                        out("z10") _,
+                        out("z11") _,
+                        out("z14") _,
+                        out("z15") _,
+                        out("p0") _,
+                        out("p1") _,
+                        out("p4") _,
+                        clobber_abi("C"),
+                    )
+                };
+            }
+            // Only lhs rows `0..ceil(m / N) * N` are guaranteed to exist (see the
+            // half-height kernel), so a panel of at most `N` rows must not take the
+            // full kernel, which loads `MR = 2 * N` rows per `k` step.
+            if m <= N {
+                call!(t4a_gemm_f64_sme_ukr_half);
+            } else {
+                call!(t4a_gemm_f64_sme_ukr);
+            }
 
             if epilogue != 0 {
                 return;
