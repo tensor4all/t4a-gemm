@@ -1,4 +1,4 @@
-use crate::Parallelism;
+use crate::{DomainSlot, Fork, Parallelism, TeamScratch};
 use core::any::TypeId;
 
 #[allow(non_camel_case_types)]
@@ -502,6 +502,250 @@ unsafe fn gemm_imp<T: 'static>(
         parallelism,
         stack,
     )
+}
+
+/// Shape-dependent caller storage query for [`gemm_team::<T>`](gemm_team) (t4a-gemm#31, NUMA
+/// workspace v1 spec §5).
+///
+/// Returns `TeamScratch { per_domain, per_member }`:
+/// - `per_domain`: storage required for each L3 domain (shared packed-RHS panel + in-domain
+///   synchronisation flags when `max_domain_width > 1`).
+/// - `per_member`: storage required for each participant (private packed-LHS block).
+///
+/// The query covers both matrix orientations (`gemm_team` transposes when `dst` is closer to
+/// row-major) and all kernels compiled for the target. Returns [`TeamScratch::EMPTY`] when
+/// `m == 0 || n == 0 || k == 0`.
+///
+/// # Panics
+///
+/// Panics if `T` is not `f32`, `f64`, `gemm::c32`, or `gemm::c64`.
+pub fn gemm_team_scratch<T: 'static>(
+    m: usize,
+    n: usize,
+    k: usize,
+    max_domain_width: usize,
+) -> TeamScratch {
+    let one = |m, n| {
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            gemm_f64::gemm::f64::gemm_team_scratch(m, n, k, max_domain_width)
+        } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+            gemm_f32::gemm::f32::gemm_team_scratch(m, n, k, max_domain_width)
+        } else if TypeId::of::<T>() == TypeId::of::<c64>() {
+            gemm_c64::gemm::f64::gemm_team_scratch(m, n, k, max_domain_width)
+        } else if TypeId::of::<T>() == TypeId::of::<c32>() {
+            gemm_c32::gemm::f32::gemm_team_scratch(m, n, k, max_domain_width)
+        } else {
+            panic!("gemm_team_scratch supports f32, f64, c32 and c64");
+        }
+    };
+    one(m, n).or(one(n, m))
+}
+
+/// Team-driven parallel GEMM: `dst := alpha×dst + beta×lhs×rhs` (t4a-gemm#31, NUMA workspace v1
+/// spec §5).
+///
+/// The caller supplies the parallel participants through `fork`, the per-participant L3-domain
+/// map through `domains` (length `fork.width()`, D6), one uninitialised `per_domain[d]` region
+/// per L3 domain, and per-participant uninitialised storage through `member_storage(p)` (called
+/// only from inside `fork.run` for that participant `p`).
+///
+/// The kernel never spawns threads, allocates on the heap, touches `L2_SLAB` or `PACK_BUF`, or
+/// zero-fills caller storage. Output columns are split across domains in proportion to domain
+/// width; within each domain, members pack the domain's shared RHS panel cooperatively,
+/// synchronise via flags inside `per_domain[d]` (D7), and compute their disjoint tiles using
+/// their own `member_storage(p)` for packed LHS.
+///
+/// With sufficient caller storage sized by [`gemm_team_scratch::<T>(m, n, k, max_domain_width)`],
+/// results are bit-for-bit identical to [`gemm_with_stack`] with `Parallelism::None`.
+///
+/// # Safety
+///
+/// Same matrix pointer/stride contract as [`gemm`], plus:
+/// - each `per_domain[d]` points to at least `req.per_domain.size_bytes()` writable bytes;
+/// - `member_storage(p)` returns a pointer to at least `req.per_member.size_bytes()` writable
+///   bytes, disjoint across all `p`, all domains, and the matrix buffers;
+/// - participants in the same domain make forward progress concurrently under `fork.run`.
+///
+/// # Panics
+///
+/// Panics if `T` is not `f32`, `f64`, `gemm::c32`, or `gemm::c64`, or if `fork`/`domains`/
+/// `per_domain` invariants are violated.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_team<T: 'static>(
+    m: usize,
+    n: usize,
+    k: usize,
+    mut dst: *mut T,
+    dst_cs: isize,
+    dst_rs: isize,
+    read_dst: bool,
+    lhs: *const T,
+    lhs_cs: isize,
+    lhs_rs: isize,
+    rhs: *const T,
+    rhs_cs: isize,
+    rhs_rs: isize,
+    alpha: T,
+    beta: T,
+    conj_dst: bool,
+    conj_lhs: bool,
+    conj_rhs: bool,
+    fork: &dyn Fork,
+    domains: &[DomainSlot],
+    per_domain: &[*mut u8],
+    member_storage: impl Fn(usize) -> *mut u8 + Sync,
+) {
+    let do_transpose = dst_cs.abs() < dst_rs.abs();
+
+    let (
+        m,
+        n,
+        mut dst_cs,
+        mut dst_rs,
+        mut lhs,
+        mut lhs_cs,
+        mut lhs_rs,
+        mut rhs,
+        mut rhs_cs,
+        mut rhs_rs,
+        conj_lhs,
+        conj_rhs,
+    ) = if do_transpose {
+        (
+            n, m, dst_rs, dst_cs, rhs, rhs_rs, rhs_cs, lhs, lhs_rs, lhs_cs, conj_rhs, conj_lhs,
+        )
+    } else {
+        (
+            m, n, dst_cs, dst_rs, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs, conj_lhs, conj_rhs,
+        )
+    };
+
+    if dst_rs < 0 && m > 0 {
+        dst = dst.wrapping_offset((m - 1) as isize * dst_rs);
+        dst_rs = -dst_rs;
+        lhs = lhs.wrapping_offset((m - 1) as isize * lhs_rs);
+        lhs_rs = -lhs_rs;
+    }
+
+    if dst_cs < 0 && n > 0 {
+        dst = dst.wrapping_offset((n - 1) as isize * dst_cs);
+        dst_cs = -dst_cs;
+        rhs = rhs.wrapping_offset((n - 1) as isize * rhs_cs);
+        rhs_cs = -rhs_cs;
+    }
+
+    if lhs_cs < 0 && k > 0 {
+        lhs = lhs.wrapping_offset((k - 1) as isize * lhs_cs);
+        lhs_cs = -lhs_cs;
+        rhs = rhs.wrapping_offset((k - 1) as isize * rhs_rs);
+        rhs_rs = -rhs_rs;
+    }
+
+    let member_storage: &(dyn Fn(usize) -> *mut u8 + Sync) = &member_storage;
+
+    if TypeId::of::<T>() == TypeId::of::<f64>() {
+        gemm_f64::gemm::f64::get_gemm_team_fn()(
+            m,
+            n,
+            k,
+            dst as *mut f64,
+            dst_cs,
+            dst_rs,
+            read_dst,
+            lhs as *const f64,
+            lhs_cs,
+            lhs_rs,
+            rhs as *const f64,
+            rhs_cs,
+            rhs_rs,
+            *(&alpha as *const T as *const f64),
+            *(&beta as *const T as *const f64),
+            false,
+            false,
+            false,
+            fork,
+            domains,
+            per_domain,
+            member_storage,
+        )
+    } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+        gemm_f32::gemm::f32::get_gemm_team_fn()(
+            m,
+            n,
+            k,
+            dst as *mut f32,
+            dst_cs,
+            dst_rs,
+            read_dst,
+            lhs as *const f32,
+            lhs_cs,
+            lhs_rs,
+            rhs as *const f32,
+            rhs_cs,
+            rhs_rs,
+            *(&alpha as *const T as *const f32),
+            *(&beta as *const T as *const f32),
+            false,
+            false,
+            false,
+            fork,
+            domains,
+            per_domain,
+            member_storage,
+        )
+    } else if TypeId::of::<T>() == TypeId::of::<c64>() {
+        gemm_c64::gemm::f64::get_gemm_team_fn()(
+            m,
+            n,
+            k,
+            dst as *mut c64,
+            dst_cs,
+            dst_rs,
+            read_dst,
+            lhs as *const c64,
+            lhs_cs,
+            lhs_rs,
+            rhs as *const c64,
+            rhs_cs,
+            rhs_rs,
+            *(&alpha as *const T as *const c64),
+            *(&beta as *const T as *const c64),
+            conj_dst,
+            conj_lhs,
+            conj_rhs,
+            fork,
+            domains,
+            per_domain,
+            member_storage,
+        )
+    } else if TypeId::of::<T>() == TypeId::of::<c32>() {
+        gemm_c32::gemm::f32::get_gemm_team_fn()(
+            m,
+            n,
+            k,
+            dst as *mut c32,
+            dst_cs,
+            dst_rs,
+            read_dst,
+            lhs as *const c32,
+            lhs_cs,
+            lhs_rs,
+            rhs as *const c32,
+            rhs_cs,
+            rhs_rs,
+            *(&alpha as *const T as *const c32),
+            *(&beta as *const T as *const c32),
+            conj_dst,
+            conj_lhs,
+            conj_rhs,
+            fork,
+            domains,
+            per_domain,
+            member_storage,
+        )
+    } else {
+        panic!("gemm_team supports f32, f64, c32 and c64");
+    }
 }
 
 /// `dst := alpha * dst + beta * lhs * rhs` for the sealed real input pairs in

@@ -112,19 +112,37 @@ impl core::ops::DerefMut for PackBuffer {
     }
 }
 
+/// Minimum per-thread retention ceiling for [`PACK_BUF`] (32 MiB): covers large packed-RHS
+/// buffers (such as 2048x2048 f64/c64 products) even on targets that report no L3 cache size
+/// (Apple Silicon reports `L3 = 0`) or a small default L3.
+#[cfg(feature = "std")]
+const PACK_BUF_RETENTION_CAP_FLOOR: usize = 32 * 1024 * 1024;
+
+/// Per-thread ceiling for [`PACK_BUF`] retention (t4a-gemm#30): one L3 cache size when larger
+/// than the floor, at least L2, and at least [`PACK_BUF_RETENTION_CAP_FLOOR`].
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn pack_buf_retention_cap() -> usize {
+    CACHE_INFO[2]
+        .cache_bytes
+        .max(CACHE_INFO[1].cache_bytes)
+        .max(PACK_BUF_RETENTION_CAP_FLOOR)
+}
+
 #[cfg(feature = "std")]
 impl Drop for PackBuffer {
     fn drop(&mut self) {
         let buf = self.0.take();
-        // Keep whatever this call allocated: one pack buffer per thread, as large as the largest
-        // pack request that thread has made, and no numeric cap. Capping the kept size at
-        // `CACHE_INFO[1].cache_bytes` made every product above the cap allocate and free a
-        // buffer on every warm call (colmat#169). A thread that once ran a very large product
-        // keeps that request for the life of the thread. Between this buffer and one a nested
-        // call left behind (see above) the larger one is kept.
+        // Retain up to the largest pack buffer this thread has needed, capped at
+        // `pack_buf_retention_cap()` (t4a-gemm#30). Small buffers (<= L2) and large buffers up to
+        // the ceiling are kept and reused across calls, replacing the retained buffer only when a
+        // larger request within the ceiling arrives. Requests above the ceiling are freed on drop
+        // and never evict a smaller retained buffer (`take` already puts a too-small buffer back).
+        let cap = pack_buf_retention_cap();
+        let keep = buf.filter(|b| b.len() <= cap);
         let _ = PACK_BUF.try_with(|slot| {
             let other = slot.take();
-            slot.set(match (buf, other) {
+            slot.set(match (keep, other) {
                 (Some(a), Some(b)) => Some(if a.len() >= b.len() { a } else { b }),
                 (a, b) => a.or(b),
             });
@@ -428,6 +446,232 @@ pub fn gemm_scratch_bound_generic<T, const MR: usize, const NR: usize>(
     StackReq::new_aligned::<T>(rhs, CACHELINE_ALIGN)
         .and(StackReq::new_aligned::<T>(lhs, CACHELINE_ALIGN))
         .and(StackReq::new_aligned::<T>(lhs, CACHELINE_ALIGN))
+}
+
+/// Parallel execution driver supplied by the caller (e.g. a `threadteam` region) for the
+/// team-driven GEMM entry (t4a-gemm#31, NUMA workspace v1 spec §5).
+///
+/// The kernel never spawns threads; it calls [`Fork::run`] and distributes work over
+/// participants `0..self.width()`. Participants belonging to the same L3 domain must make
+/// forward progress concurrently because cooperative RHS packing synchronises within each domain.
+pub trait Fork {
+    /// Number of participants (`>= 1`).
+    fn width(&self) -> usize;
+
+    /// Executes `f(p)` for each participant `p` in `0..self.width()`, returning once all
+    /// participants have completed.
+    fn run(&self, f: &(dyn Fn(usize) + Sync));
+}
+
+/// Per-participant L3-domain placement descriptor (NUMA workspace v1 spec D6).
+///
+/// Passed to team-driven GEMM entries as `&[DomainSlot]` of length `fork.width()`, indexed by
+/// participant `p`. Participants of the same domain need not occupy contiguous indices.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DomainSlot {
+    /// Index into the caller's `per_domain` slice (`0..per_domain.len()`).
+    pub domain: usize,
+    /// This participant's rank within its domain (`0..width`).
+    pub rank: usize,
+    /// Number of participants sharing this domain (`>= 1`).
+    pub width: usize,
+}
+
+/// Caller-supplied packing storage requirements for the team-driven GEMM entry:
+/// - `per_domain`: one uninitialised buffer per L3 domain, holding its shared packed-RHS panel
+///   and in-domain synchronisation flags (NUMA workspace v1 spec D4/D7).
+/// - `per_member`: one uninitialised buffer per participant, holding its private packed-LHS block.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TeamScratch {
+    pub per_domain: StackReq,
+    pub per_member: StackReq,
+}
+
+impl TeamScratch {
+    /// Empty requirement (zero bytes, alignment 1).
+    pub const EMPTY: Self = Self {
+        per_domain: StackReq::EMPTY,
+        per_member: StackReq::EMPTY,
+    };
+
+    /// Requirement large enough to satisfy either `self` or `other`.
+    #[inline]
+    pub fn or(self, other: Self) -> Self {
+        Self {
+            per_domain: self.per_domain.or(other.per_domain),
+            per_member: self.per_member.or(other.per_member),
+        }
+    }
+}
+
+/// Shape-dependent caller storage query for
+/// [`gemm_basic_generic_team::<_, T, _, MR, NR, ..>`](gemm_basic_generic_team).
+///
+/// `per_domain` covers the shared packed-RHS panel, in-domain synchronisation flags (when
+/// `max_domain_width > 1`), and cache-line alignment slack. `per_member` covers one participant's
+/// packed-LHS block and cache-line alignment slack.
+pub fn gemm_team_scratch_generic<T, const MR: usize, const NR: usize>(
+    m: usize,
+    n: usize,
+    k: usize,
+    max_domain_width: usize,
+) -> TeamScratch {
+    if m == 0 || n == 0 || k == 0 {
+        return TeamScratch::EMPTY;
+    }
+    let params = block_params::<T, MR, NR>(m, n, k, Parallelism::None);
+    let (rhs, _, packed_lhs) = stack_lens::<MR, NR>(m, params, true, false);
+    let barrier_bytes = if max_domain_width > 1 {
+        CACHELINE_ALIGN
+    } else {
+        0
+    };
+    let per_domain = StackReq::new_aligned::<u8>(CACHELINE_ALIGN + barrier_bytes, CACHELINE_ALIGN)
+        .and(StackReq::new_aligned::<T>(rhs, CACHELINE_ALIGN));
+    let per_member = StackReq::new_aligned::<u8>(CACHELINE_ALIGN, CACHELINE_ALIGN)
+        .and(StackReq::new_aligned::<T>(packed_lhs, CACHELINE_ALIGN));
+    TeamScratch {
+        per_domain,
+        per_member,
+    }
+}
+
+/// Aligns `ptr` up to `align` (a power of two) while preserving pointer provenance.
+#[inline(always)]
+fn align_up_ptr(ptr: *mut u8, align: usize) -> *mut u8 {
+    let addr = ptr as usize;
+    let aligned = (addr + (align - 1)) & !(align - 1);
+    ptr.wrapping_add(aligned - addr)
+}
+
+/// Sense-reversing in-domain spin barrier kept inside the caller's `per_domain` storage (D7).
+#[repr(C)]
+struct DomainBarrier {
+    arrived: AtomicUsize,
+    generation: AtomicUsize,
+}
+
+impl DomainBarrier {
+    #[inline(always)]
+    unsafe fn init(ptr: *mut Self) {
+        ptr.write(Self {
+            arrived: AtomicUsize::new(0),
+            generation: AtomicUsize::new(0),
+        });
+    }
+
+    #[inline(always)]
+    fn wait(&self, width: usize, gen: &mut usize) {
+        if width <= 1 {
+            return;
+        }
+        let next_gen = gen.wrapping_add(1);
+        if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == width {
+            self.arrived.store(0, Ordering::Relaxed);
+            self.generation.store(next_gen, Ordering::Release);
+        } else {
+            while self.generation.load(Ordering::Acquire) != next_gen {
+                core::hint::spin_loop();
+            }
+        }
+        *gen = next_gen;
+    }
+}
+
+/// `Sync` view of `&[*mut u8]` for passing per-domain pointers into `Fork::run`.
+#[derive(Copy, Clone)]
+struct SyncPtrSlice {
+    ptr: *const *mut u8,
+    len: usize,
+}
+
+unsafe impl Sync for SyncPtrSlice {}
+
+impl SyncPtrSlice {
+    #[inline(always)]
+    unsafe fn get(self, index: usize) -> *mut u8 {
+        debug_assert!(index < self.len);
+        *self.ptr.add(index)
+    }
+}
+
+/// Validates `fork`, `domains`, and `per_domain` without heap allocation.
+fn validate_team_args(fork: &dyn Fork, domains: &[DomainSlot], per_domain: &[*mut u8]) {
+    let width = fork.width();
+    assert!(width > 0, "Fork::width() must be at least 1");
+    assert_eq!(
+        domains.len(),
+        width,
+        "domains length ({}) must equal fork.width() ({})",
+        domains.len(),
+        width
+    );
+    assert!(!per_domain.is_empty(), "per_domain must be non-empty");
+    for (p, slot) in domains.iter().enumerate() {
+        assert!(
+            slot.domain < per_domain.len(),
+            "participant {p} has domain {} >= per_domain.len() ({})",
+            slot.domain,
+            per_domain.len()
+        );
+        assert!(
+            slot.width > 0 && slot.rank < slot.width,
+            "participant {p} has invalid domain rank/width ({}/{})",
+            slot.rank,
+            slot.width
+        );
+    }
+    #[cfg(debug_assertions)]
+    {
+        for (p, slot) in domains.iter().enumerate() {
+            let mut count = 0usize;
+            for (q, other) in domains.iter().enumerate() {
+                if other.domain == slot.domain {
+                    debug_assert_eq!(
+                        other.width, slot.width,
+                        "participants {p} and {q} disagree on domain {} width",
+                        slot.domain
+                    );
+                    if q != p {
+                        debug_assert_ne!(
+                            other.rank, slot.rank,
+                            "participants {p} and {q} share rank {} in domain {}",
+                            slot.rank, slot.domain
+                        );
+                    }
+                    count += 1;
+                }
+            }
+            debug_assert_eq!(
+                count, slot.width,
+                "domain {} has {count} participants, expected width {}",
+                slot.domain, slot.width
+            );
+        }
+    }
+}
+
+/// Computes the column range `[col_start, col_end)` owned by `domain` (proportional to its
+/// participant count, aligned to `NR` micro-panels) in `O(domains.len())` time and zero allocation.
+#[inline]
+fn domain_col_range(
+    domain: usize,
+    domain_width: usize,
+    domains: &[DomainSlot],
+    n: usize,
+    n_tiles: usize,
+    nr: usize,
+) -> (usize, usize) {
+    let total = domains.len();
+    let mut prefix = 0usize;
+    for s in domains {
+        if s.domain < domain {
+            prefix += 1;
+        }
+    }
+    let tile_start = ((n_tiles as u128 * prefix as u128) / total as u128) as usize;
+    let tile_end = ((n_tiles as u128 * (prefix + domain_width) as u128) / total as u128) as usize;
+    ((tile_start * nr).min(n), (tile_end * nr).min(n))
 }
 
 #[inline(always)]
@@ -1308,6 +1552,656 @@ pub unsafe fn gemm_blocked_generic_with_stack<
     }
 }
 
+/// Team-driven parallel GEMM entry with caller-supplied per-domain and per-member packing storage
+/// (t4a-gemm#31, NUMA workspace v1 spec §5).
+///
+/// The kernel never spawns threads, allocates on the heap, touches `L2_SLAB` or `PACK_BUF`, or
+/// zero-fills caller storage. Each domain packs its own shared RHS panel cooperatively into
+/// `per_domain[d]`, synchronises via flags stored inside `per_domain[d]` (D7), and each
+/// participant obtains its private packed-LHS storage from `member_storage(p)` inside `fork.run`.
+///
+/// # Safety
+///
+/// In addition to the matrix pointer/stride safety requirements of [`gemm_basic_generic`]:
+/// - Every `per_domain[d]` must point to at least `req.per_domain.size_bytes()` writable bytes,
+///   disjoint from all other domain buffers, member buffers, and matrix buffers.
+/// - For each participant `p` in `0..fork.width()`, `member_storage(p)` must return a pointer to
+///   at least `req.per_member.size_bytes()` writable bytes, disjoint from all other participants'
+///   member buffers, domain buffers, and matrix buffers.
+/// - Here `req = gemm_team_scratch_generic::<T, MR, NR>(m, n, k, max_domain_width)` where
+///   `max_domain_width` is at least the maximum `slot.width` in `domains`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub unsafe fn gemm_basic_generic_team<
+    S: MixedSimd<T, T, T, T>,
+    T: Copy
+        + Zero
+        + One
+        + Conj
+        + Send
+        + Sync
+        + core::fmt::Debug
+        + core::ops::Add<Output = T>
+        + core::ops::Mul<Output = T>
+        + core::cmp::PartialEq
+        + 'static
+        + PackOperand<T>,
+    const N: usize,
+    const MR: usize,
+    const NR: usize,
+    const MR_DIV_N: usize,
+    const H_M: usize,
+    const H_N: usize,
+>(
+    simd: S,
+    m: usize,
+    n: usize,
+    k: usize,
+    dst: *mut T,
+    dst_cs: isize,
+    dst_rs: isize,
+    read_dst: bool,
+    lhs: *const T,
+    lhs_cs: isize,
+    lhs_rs: isize,
+    rhs: *const T,
+    rhs_cs: isize,
+    rhs_rs: isize,
+    mut alpha: T,
+    beta: T,
+    conj_dst: bool,
+    conj_lhs: bool,
+    conj_rhs: bool,
+    mul_add: impl Copy + Fn(T, T, T) -> T,
+    dispatcher: &[[MicroKernelFn<T>; NR]; MR_DIV_N],
+    horizontal_dispatcher: &[[HMicroKernelFn<T>; H_N]; H_M],
+    _requires_row_major_rhs: bool,
+    fork: &dyn Fork,
+    domains: &[DomainSlot],
+    per_domain: &[*mut u8],
+    member_storage: &(dyn Fn(usize) -> *mut u8 + Sync),
+) {
+    validate_team_args(fork, domains, per_domain);
+
+    if m == 0 || n == 0 {
+        return;
+    }
+    if !read_dst {
+        alpha.set_zero();
+    }
+
+    if k == 0 {
+        if alpha.is_zero() {
+            for j in 0..n {
+                for i in 0..m {
+                    *dst.offset(i as isize * dst_rs + j as isize * dst_cs) = T::zero();
+                }
+            }
+            return;
+        }
+        if alpha.is_one() && !conj_dst {
+            return;
+        }
+        if conj_dst {
+            for j in 0..n {
+                for i in 0..m {
+                    let dst = dst.offset(i as isize * dst_rs + j as isize * dst_cs);
+                    *dst = alpha * (*dst).conj();
+                }
+            }
+        } else {
+            for j in 0..n {
+                for i in 0..m {
+                    let dst = dst.offset(i as isize * dst_rs + j as isize * dst_cs);
+                    *dst = alpha * *dst;
+                }
+            }
+        }
+        return;
+    }
+
+    if (H_M > 0 && H_N > 0) && (!conj_dst && lhs_cs == 1 && rhs_rs == 1 && (m * n) <= 16 * 16) {
+        let kc = 1024;
+        let mut depth = 0;
+        let mut conj_dst = conj_dst;
+        while depth < k {
+            let kb = Ord::min(kc, k - depth);
+            let alpha_status = if alpha.is_zero() {
+                0
+            } else if alpha.is_one() {
+                1
+            } else {
+                2
+            };
+
+            let mut col = 0;
+            while col < n {
+                let nb = Ord::min(H_N, n - col);
+
+                let mut row = 0;
+                while row < m {
+                    let mb = Ord::min(H_M, m - row);
+
+                    horizontal_dispatcher[mb - 1][nb - 1](
+                        kb,
+                        dst.wrapping_offset(dst_rs * row as isize + dst_cs * col as isize),
+                        lhs.wrapping_offset(lhs_rs * row as isize + depth as isize),
+                        rhs.wrapping_offset(rhs_cs * col as isize + depth as isize),
+                        dst_cs,
+                        dst_rs,
+                        lhs_rs,
+                        rhs_cs,
+                        alpha,
+                        beta,
+                        alpha_status,
+                        conj_dst,
+                        conj_lhs,
+                        conj_rhs,
+                    );
+
+                    row += mb;
+                }
+
+                col += nb;
+            }
+
+            alpha = T::one();
+            conj_dst = false;
+            depth += kb;
+        }
+        return;
+    }
+
+    if !conj_dst && !conj_lhs && !conj_rhs {
+        if k <= 2 {
+            gevv::gevv(
+                simd, m, n, k, dst, dst_cs, dst_rs, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs,
+                alpha, beta, mul_add,
+            );
+            return;
+        }
+
+        if n <= 1 && lhs_rs == 1 && dst_rs == 1 {
+            gemv::mixed_gemv_colmajor(
+                simd, m, n, k, dst, dst_cs, dst_rs, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs,
+                alpha, beta,
+            );
+            return;
+        }
+        if n <= 1 && lhs_cs == 1 && rhs_rs == 1 {
+            gemv::mixed_gemv_rowmajor(
+                simd, m, n, k, dst, dst_cs, dst_rs, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs,
+                alpha, beta,
+            );
+            return;
+        }
+        if m <= 1 && rhs_cs == 1 && dst_cs == 1 {
+            gemv::mixed_gemv_colmajor(
+                simd, n, m, k, dst, dst_rs, dst_cs, rhs, rhs_rs, rhs_cs, lhs, lhs_rs, lhs_cs,
+                alpha, beta,
+            );
+            return;
+        }
+        if m <= 1 && rhs_rs == 1 && lhs_cs == 1 {
+            gemv::mixed_gemv_rowmajor(
+                simd, n, m, k, dst, dst_rs, dst_cs, rhs, rhs_rs, rhs_cs, lhs, lhs_rs, lhs_cs,
+                alpha, beta,
+            );
+            return;
+        }
+    }
+
+    gemm_blocked_generic_team::<S, T, T, T, N, MR, NR, MR_DIV_N>(
+        simd,
+        m,
+        n,
+        k,
+        dst,
+        dst_cs,
+        dst_rs,
+        lhs,
+        lhs_cs,
+        lhs_rs,
+        rhs,
+        rhs_cs,
+        rhs_rs,
+        alpha,
+        beta,
+        conj_dst,
+        conj_lhs,
+        conj_rhs,
+        dispatcher,
+        _requires_row_major_rhs,
+        fork,
+        domains,
+        per_domain,
+        member_storage,
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub unsafe fn gemm_blocked_generic_team<
+    S: MixedSimd<T, T, T, T>,
+    Lhs: PackOperand<T>,
+    Rhs: PackOperand<T>,
+    T: Copy
+        + Zero
+        + One
+        + Conj
+        + Send
+        + Sync
+        + core::fmt::Debug
+        + core::ops::Add<Output = T>
+        + core::ops::Mul<Output = T>
+        + core::cmp::PartialEq
+        + 'static
+        + PackOperand<T>,
+    const N: usize,
+    const MR: usize,
+    const NR: usize,
+    const MR_DIV_N: usize,
+>(
+    simd: S,
+    m: usize,
+    n: usize,
+    k: usize,
+    dst: *mut T,
+    dst_cs: isize,
+    dst_rs: isize,
+    lhs: *const Lhs,
+    lhs_cs: isize,
+    lhs_rs: isize,
+    rhs: *const Rhs,
+    rhs_cs: isize,
+    rhs_rs: isize,
+    alpha: T,
+    beta: T,
+    conj_dst: bool,
+    conj_lhs: bool,
+    conj_rhs: bool,
+    dispatcher: &[[MicroKernelFn<T>; NR]; MR_DIV_N],
+    _requires_row_major_rhs: bool,
+    fork: &dyn Fork,
+    domains: &[DomainSlot],
+    per_domain: &[*mut u8],
+    member_storage: &(dyn Fn(usize) -> *mut u8 + Sync),
+) {
+    let params = block_params::<T, MR, NR>(m, n, k, Parallelism::None);
+    let KernelParams { kc, mc, nc } = params;
+
+    let packed_rhs_stride = kc * NR;
+    let packed_lhs_stride = kc * MR;
+
+    let dst = Ptr(dst);
+    let lhs = Ptr(lhs as *mut Lhs);
+    let rhs = Ptr(rhs as *mut Rhs);
+    let pack_lhs_required = core::any::TypeId::of::<Lhs>() != core::any::TypeId::of::<T>();
+    let pack_rhs_required = core::any::TypeId::of::<Rhs>() != core::any::TypeId::of::<T>();
+
+    #[cfg(target_arch = "aarch64")]
+    let do_pack_rhs =
+        pack_rhs_required || _requires_row_major_rhs || m > get_rhs_packing_threshold() * MR;
+
+    #[cfg(not(target_arch = "aarch64"))]
+    let do_pack_rhs = pack_rhs_required
+        || (rhs_rs.unsigned_abs() != 1 && m > 2 * MR)
+        || (rhs_rs.unsigned_abs() == 1 && m > get_rhs_packing_threshold() * MR);
+
+    // Match the row-chunk rounding of `gemm_blocked_generic_with_stack` (`do_prepack_lhs`) so
+    // every microkernel call sees the exact same `(m_chunk_inner, n_chunk_inner, k_chunk)` and
+    // summation order as `Parallelism::None`.
+    let keep_unrounded_m_chunk = m <= 2 * mc && (!m.is_multiple_of(N) || lhs_rs != 1);
+
+    let packed_rhs_rs = if do_pack_rhs { NR as isize } else { rhs_rs };
+    let packed_rhs_cs = if do_pack_rhs { 1 } else { rhs_cs };
+
+    let n_tiles = n.msrv_div_ceil(NR);
+    let m_rows = m.min(mc);
+    let domain_ptrs = SyncPtrSlice {
+        ptr: per_domain.as_ptr(),
+        len: per_domain.len(),
+    };
+
+    // Per-domain barrier headers live inside `per_domain[d]` (D7) and are initialised by domain
+    // `d`'s `rank == 0` member so the leader never touches `per_domain[d]` (preserving NUMA
+    // first-touch and per-domain write isolation). A tiny stack-local 1-byte readiness array
+    // avoids a second `fork.run` dispatch for up to 256 domains; above 256 domains a zero-alloc
+    // init pass handles initialisation before the compute pass.
+    const STACK_DOMAIN_FLAGS: usize = 256;
+    let use_stack_flags = per_domain.len() <= STACK_DOMAIN_FLAGS;
+    let header_ready: [core::sync::atomic::AtomicU8; STACK_DOMAIN_FLAGS] =
+        [const { core::sync::atomic::AtomicU8::new(0) }; STACK_DOMAIN_FLAGS];
+
+    if do_pack_rhs && !use_stack_flags {
+        fork.run(&|p| {
+            let slot = domains[p];
+            if slot.width > 1 && slot.rank == 0 {
+                let (col_start, col_end) =
+                    domain_col_range(slot.domain, slot.width, domains, n, n_tiles, NR);
+                if col_start < col_end {
+                    let base = align_up_ptr(domain_ptrs.get(slot.domain), CACHELINE_ALIGN);
+                    DomainBarrier::init(base as *mut DomainBarrier);
+                }
+            }
+        });
+    }
+
+    fork.run(&|p| {
+        let slot = domains[p];
+        let (domain_col_start, domain_col_end) =
+            domain_col_range(slot.domain, slot.width, domains, n, n_tiles, NR);
+        if domain_col_start >= domain_col_end {
+            return;
+        }
+
+        let domain_width = slot.width;
+        let rank = slot.rank;
+        let packing_threshold = if domain_width == 1 {
+            get_lhs_packing_threshold_single_thread()
+        } else {
+            get_lhs_packing_threshold_multi_thread()
+        };
+
+        let (barrier, packed_rhs) = if do_pack_rhs {
+            let base = align_up_ptr(domain_ptrs.get(slot.domain), CACHELINE_ALIGN);
+            if domain_width > 1 {
+                let b_ptr = base as *mut DomainBarrier;
+                if use_stack_flags {
+                    if rank == 0 {
+                        DomainBarrier::init(b_ptr);
+                        header_ready[slot.domain].store(1, Ordering::Release);
+                    } else {
+                        while header_ready[slot.domain].load(Ordering::Acquire) == 0 {
+                            core::hint::spin_loop();
+                        }
+                    }
+                }
+                (Some(&*b_ptr), Ptr(base.add(CACHELINE_ALIGN) as *mut T))
+            } else {
+                (None, Ptr(base as *mut T))
+            }
+        } else {
+            (None, Ptr(core::ptr::null_mut()))
+        };
+
+        // `m_rows <= 64` (small branch) or `mc <= 8 * MR` (`kernel_params`), so
+        // `m_rows.msrv_div_ceil(MR) <= DID_PACK_LHS_INLINE` and `DidPackLhs` stays inline.
+        let mut did_pack_lhs_storage = DidPackLhs::new(m_rows.msrv_div_ceil(MR));
+        let did_pack_lhs = did_pack_lhs_storage.as_mut_slice();
+        let mut member_packed_lhs: Option<Ptr<T>> = None;
+
+        let mut barrier_gen = 0usize;
+        let mut first_rhs_pack = true;
+
+        let mut col_outer = domain_col_start;
+        while col_outer != domain_col_end {
+            let n_chunk = nc.min(domain_col_end - col_outer);
+
+            let mut alpha = alpha;
+            let mut conj_dst = conj_dst;
+
+            let mut depth_outer = 0;
+            while depth_outer != k {
+                let k_chunk = kc.min(k - depth_outer);
+                let alpha_status = if alpha.is_zero() {
+                    0
+                } else if alpha.is_one() {
+                    1
+                } else {
+                    2
+                };
+
+                if do_pack_rhs {
+                    if !first_rhs_pack {
+                        if let Some(b) = barrier {
+                            b.wait(domain_width, &mut barrier_gen);
+                        }
+                    }
+                    first_rhs_pack = false;
+
+                    if domain_width <= 1 {
+                        #[cfg(target_arch = "aarch64")]
+                        Rhs::pack_rhs::<S, N, NR>(
+                            simd,
+                            n_chunk,
+                            k_chunk,
+                            packed_rhs,
+                            rhs.wrapping_offset(
+                                depth_outer as isize * rhs_rs + col_outer as isize * rhs_cs,
+                            ),
+                            rhs_cs,
+                            rhs_rs,
+                            packed_rhs_stride,
+                        );
+                        #[cfg(not(target_arch = "aarch64"))]
+                        Rhs::pack_rhs::<S, 1, NR>(
+                            simd,
+                            n_chunk,
+                            k_chunk,
+                            packed_rhs,
+                            rhs.wrapping_offset(
+                                depth_outer as isize * rhs_rs + col_outer as isize * rhs_cs,
+                            ),
+                            rhs_cs,
+                            rhs_rs,
+                            packed_rhs_stride,
+                        );
+                    } else {
+                        let n_tasks = n_chunk.msrv_div_ceil(NR);
+                        let base = n_tasks / domain_width;
+                        let rem = n_tasks % domain_width;
+
+                        let rank_to_col_inner = |r: usize| {
+                            if r == domain_width {
+                                return n_chunk;
+                            }
+                            let col = if r < rem {
+                                NR * r * (base + 1)
+                            } else {
+                                NR * (rem + r * base)
+                            };
+                            col.min(n_chunk)
+                        };
+
+                        let col_inner = rank_to_col_inner(rank);
+                        let ncols = rank_to_col_inner(rank + 1) - col_inner;
+                        let j = col_inner / NR;
+
+                        if ncols > 0 {
+                            #[cfg(target_arch = "aarch64")]
+                            Rhs::pack_rhs::<S, N, NR>(
+                                simd,
+                                ncols,
+                                k_chunk,
+                                packed_rhs.wrapping_add(j * packed_rhs_stride),
+                                rhs.wrapping_offset(
+                                    depth_outer as isize * rhs_rs
+                                        + (col_outer + col_inner) as isize * rhs_cs,
+                                ),
+                                rhs_cs,
+                                rhs_rs,
+                                packed_rhs_stride,
+                            );
+                            #[cfg(not(target_arch = "aarch64"))]
+                            Rhs::pack_rhs::<S, 1, NR>(
+                                simd,
+                                ncols,
+                                k_chunk,
+                                packed_rhs.wrapping_add(j * packed_rhs_stride),
+                                rhs.wrapping_offset(
+                                    depth_outer as isize * rhs_rs
+                                        + (col_outer + col_inner) as isize * rhs_cs,
+                                ),
+                                rhs_cs,
+                                rhs_rs,
+                                packed_rhs_stride,
+                            );
+                        }
+
+                        if let Some(b) = barrier {
+                            b.wait(domain_width, &mut barrier_gen);
+                        }
+                    }
+                }
+
+                let n_col_mini_chunks = n_chunk.msrv_div_ceil(NR);
+
+                let mut n_jobs = 0;
+                let mut row_outer = 0;
+                while row_outer != m {
+                    let mut m_chunk = mc.min(m - row_outer);
+                    if m_chunk > N && !keep_unrounded_m_chunk {
+                        m_chunk = m_chunk / N * N;
+                    }
+                    let n_row_mini_chunks = m_chunk.msrv_div_ceil(MR);
+                    n_jobs += n_col_mini_chunks * n_row_mini_chunks;
+                    row_outer += m_chunk;
+                }
+
+                let min_jobs_per_member = n_jobs / domain_width;
+                let rem = n_jobs - domain_width * min_jobs_per_member;
+                let (job_start, job_end) = if rank < rem {
+                    let start = rank * (min_jobs_per_member + 1);
+                    (start, start + min_jobs_per_member + 1)
+                } else {
+                    let start = rank * min_jobs_per_member + rem;
+                    (start, start + min_jobs_per_member)
+                };
+
+                if job_start < job_end {
+                    let mut row_outer = 0;
+                    let mut job_id = 0;
+                    while row_outer != m {
+                        let mut m_chunk = mc.min(m - row_outer);
+                        if m_chunk > N && !keep_unrounded_m_chunk {
+                            m_chunk = m_chunk / N * N;
+                        }
+                        let n_row_mini_chunks = m_chunk.msrv_div_ceil(MR);
+                        let n_mini_jobs = n_col_mini_chunks * n_row_mini_chunks;
+
+                        if job_id >= job_end {
+                            break;
+                        }
+                        if job_id + n_mini_jobs <= job_start {
+                            row_outer += m_chunk;
+                            job_id += n_mini_jobs;
+                            continue;
+                        }
+
+                        let do_pack_lhs = pack_lhs_required
+                            || keep_unrounded_m_chunk
+                            || !m_chunk.is_multiple_of(N)
+                            || lhs_rs != 1
+                            || n_chunk > packing_threshold * NR;
+                        let packed_lhs_cs = if do_pack_lhs { MR as isize } else { lhs_cs };
+                        let packed_lhs = if do_pack_lhs {
+                            *member_packed_lhs.get_or_insert_with(|| {
+                                Ptr(align_up_ptr(member_storage(p), CACHELINE_ALIGN) as *mut T)
+                            })
+                        } else {
+                            Ptr(core::ptr::null_mut())
+                        };
+
+                        let mut j = 0;
+                        did_pack_lhs.fill(false);
+                        while j < n_col_mini_chunks {
+                            let mut i = 0;
+                            while i < n_row_mini_chunks {
+                                let col_inner = NR * j;
+                                let n_chunk_inner = NR.min(n_chunk - col_inner);
+
+                                let row_inner = MR * i;
+                                let m_chunk_inner = MR.min(m_chunk - row_inner);
+
+                                if job_id < job_start || job_id >= job_end {
+                                    job_id += 1;
+                                    i += 1;
+                                    continue;
+                                }
+                                job_id += 1;
+
+                                let dst = dst.wrapping_offset(
+                                    (row_outer + row_inner) as isize * dst_rs
+                                        + (col_outer + col_inner) as isize * dst_cs,
+                                );
+
+                                let func = dispatcher[m_chunk_inner.msrv_div_ceil(N) - 1]
+                                    [n_chunk_inner - 1];
+
+                                if do_pack_lhs && !did_pack_lhs[i] {
+                                    Lhs::pack_lhs::<S, N, MR>(
+                                        simd,
+                                        m_chunk_inner,
+                                        k_chunk,
+                                        packed_lhs.wrapping_add(i * packed_lhs_stride),
+                                        lhs.wrapping_offset(
+                                            (row_outer + row_inner) as isize * lhs_rs
+                                                + depth_outer as isize * lhs_cs,
+                                        ),
+                                        lhs_cs,
+                                        lhs_rs,
+                                        packed_lhs_stride,
+                                    );
+                                    did_pack_lhs[i] = true;
+                                }
+
+                                func(
+                                    m_chunk_inner,
+                                    n_chunk_inner,
+                                    k_chunk,
+                                    dst.0,
+                                    if do_pack_lhs {
+                                        packed_lhs.wrapping_add(i * packed_lhs_stride).0
+                                    } else {
+                                        lhs.wrapping_offset(
+                                            (row_outer + row_inner) as isize * lhs_rs
+                                                + depth_outer as isize * lhs_cs,
+                                        )
+                                        .0 as *const T
+                                    },
+                                    if do_pack_rhs {
+                                        packed_rhs.wrapping_add(j * packed_rhs_stride).0
+                                    } else {
+                                        rhs.wrapping_offset(
+                                            depth_outer as isize * rhs_rs
+                                                + (col_outer + col_inner) as isize * rhs_cs,
+                                        )
+                                        .0 as *const T
+                                    },
+                                    dst_cs,
+                                    dst_rs,
+                                    packed_lhs_cs,
+                                    packed_rhs_rs,
+                                    packed_rhs_cs,
+                                    alpha,
+                                    beta,
+                                    alpha_status,
+                                    conj_dst,
+                                    conj_lhs,
+                                    conj_rhs,
+                                    core::ptr::null(),
+                                );
+                                i += 1;
+                            }
+                            j += 1;
+                        }
+
+                        row_outer += m_chunk;
+                    }
+                }
+
+                conj_dst = false;
+                alpha.set_one();
+
+                depth_outer += k_chunk;
+            }
+            col_outer += n_chunk;
+        }
+    });
+}
+
 #[macro_export]
 macro_rules! __inject_mod {
     ($module: ident, $ty: ident, $N: expr, $simd: ident, $requires_packed_rhs: expr) => {
@@ -1444,6 +2338,88 @@ macro_rules! __inject_mod {
                 }
                 $crate::gemm::gemm_scratch_bound_generic::<$ty, MR, NR>(kc_cap, m, n, k)
             }
+
+            /// Team-driven parallel entry with caller-supplied per-domain and per-member storage.
+            #[allow(clippy::too_many_arguments)]
+            #[inline(never)]
+            pub unsafe fn gemm_basic_team(
+                m: usize,
+                n: usize,
+                k: usize,
+                dst: *mut $ty,
+                dst_cs: isize,
+                dst_rs: isize,
+                read_dst: bool,
+                lhs: *const $ty,
+                lhs_cs: isize,
+                lhs_rs: isize,
+                rhs: *const $ty,
+                rhs_cs: isize,
+                rhs_rs: isize,
+                alpha: $ty,
+                beta: $ty,
+                conj_dst: bool,
+                conj_lhs: bool,
+                conj_rhs: bool,
+                fork: &dyn $crate::gemm::Fork,
+                domains: &[$crate::gemm::DomainSlot],
+                per_domain: &[*mut u8],
+                member_storage: &(dyn Fn(usize) -> *mut u8 + Sync),
+            ) {
+                $crate::gemm::gemm_basic_generic_team::<
+                    _,
+                    $ty,
+                    N,
+                    { MR_DIV_N * N },
+                    NR,
+                    MR_DIV_N,
+                    H_M,
+                    H_N,
+                >(
+                    <$crate::simd::$simd as MixedSimd<$ty, $ty, $ty, $ty>>::try_new().unwrap(),
+                    m,
+                    n,
+                    k,
+                    dst,
+                    dst_cs,
+                    dst_rs,
+                    read_dst,
+                    lhs,
+                    lhs_cs,
+                    lhs_rs,
+                    rhs,
+                    rhs_cs,
+                    rhs_rs,
+                    alpha,
+                    beta,
+                    conj_dst,
+                    conj_lhs,
+                    conj_rhs,
+                    |a, b, c| a * b + c,
+                    &UKR,
+                    &H_UKR,
+                    $requires_packed_rhs,
+                    fork,
+                    domains,
+                    per_domain,
+                    member_storage,
+                );
+            }
+
+            /// Caller storage query for [`gemm_basic_team`].
+            pub fn gemm_team_scratch(
+                m: usize,
+                n: usize,
+                k: usize,
+                max_domain_width: usize,
+            ) -> $crate::gemm::TeamScratch {
+                $crate::gemm::gemm_team_scratch_generic::<$ty, { MR_DIV_N * N }, NR>(
+                    m,
+                    n,
+                    k,
+                    max_domain_width,
+                )
+            }
         }
     };
 }
@@ -1579,6 +2555,79 @@ macro_rules! __inject_mod_cplx {
                         KC_CAP.store(kc_cap, ::core::sync::atomic::Ordering::Relaxed);
                     }
                     $crate::gemm::gemm_scratch_bound_generic::<num_complex::Complex<T>, MR, CPLX_NR>(kc_cap, m, n, k)
+                }
+
+                /// Team-driven parallel entry with caller-supplied per-domain and per-member storage.
+                #[allow(clippy::too_many_arguments)]
+                #[inline(never)]
+                pub unsafe fn gemm_basic_cplx_team(
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    dst: *mut num_complex::Complex<T>,
+                    dst_cs: isize,
+                    dst_rs: isize,
+                    read_dst: bool,
+                    lhs: *const num_complex::Complex<T>,
+                    lhs_cs: isize,
+                    lhs_rs: isize,
+                    rhs: *const num_complex::Complex<T>,
+                    rhs_cs: isize,
+                    rhs_rs: isize,
+                    alpha: num_complex::Complex<T>,
+                    beta: num_complex::Complex<T>,
+                    conj_dst: bool,
+                    conj_lhs: bool,
+                    conj_rhs: bool,
+                    fork: &dyn $crate::gemm::Fork,
+                    domains: &[$crate::gemm::DomainSlot],
+                    per_domain: &[*mut u8],
+                    member_storage: &(dyn Fn(usize) -> *mut u8 + Sync),
+                ) {
+                    $crate::gemm::gemm_basic_generic_team::<_, _, N, { CPLX_MR_DIV_N * N }, CPLX_NR, CPLX_MR_DIV_N, H_CPLX_M, H_CPLX_N>(
+                        <$crate::simd::$simd as MixedSimd<T, T, T, T>>::try_new().unwrap(),
+                        m,
+                        n,
+                        k,
+                        dst,
+                        dst_cs,
+                        dst_rs,
+                        read_dst,
+                        lhs,
+                        lhs_cs,
+                        lhs_rs,
+                        rhs,
+                        rhs_cs,
+                        rhs_rs,
+                        alpha,
+                        beta,
+                        conj_dst,
+                        conj_lhs,
+                        conj_rhs,
+                        |a, b, c| a * b + c,
+                        &CPLX_UKR,
+                        &H_CPLX_UKR,
+                        false,
+                        fork,
+                        domains,
+                        per_domain,
+                        member_storage,
+                    );
+                }
+
+                /// Caller storage query for [`gemm_basic_cplx_team`].
+                pub fn gemm_team_scratch(
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    max_domain_width: usize,
+                ) -> $crate::gemm::TeamScratch {
+                    $crate::gemm::gemm_team_scratch_generic::<num_complex::Complex<T>, { CPLX_MR_DIV_N * N }, CPLX_NR>(
+                        m,
+                        n,
+                        k,
+                        max_domain_width,
+                    )
                 }
             }
         }
@@ -1721,6 +2770,85 @@ macro_rules! __inject_sme_gate {
                         conj_rhs,
                         parallelism,
                         stack,
+                    )
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[inline(never)]
+            pub unsafe fn gemm_basic_team(
+                m: usize,
+                n: usize,
+                k: usize,
+                dst: *mut $elem,
+                dst_cs: isize,
+                dst_rs: isize,
+                read_dst: bool,
+                lhs: *const $elem,
+                lhs_cs: isize,
+                lhs_rs: isize,
+                rhs: *const $elem,
+                rhs_cs: isize,
+                rhs_rs: isize,
+                alpha: $elem,
+                beta: $elem,
+                conj_dst: bool,
+                conj_lhs: bool,
+                conj_rhs: bool,
+                fork: &dyn $crate::gemm::Fork,
+                domains: &[$crate::gemm::DomainSlot],
+                per_domain: &[*mut u8],
+                member_storage: &(dyn Fn(usize) -> *mut u8 + Sync),
+            ) {
+                if THRESHOLDS.wants_sme(m, n, k) {
+                    super::sme::gemm_basic_team(
+                        m,
+                        n,
+                        k,
+                        dst,
+                        dst_cs,
+                        dst_rs,
+                        read_dst,
+                        lhs,
+                        lhs_cs,
+                        lhs_rs,
+                        rhs,
+                        rhs_cs,
+                        rhs_rs,
+                        alpha,
+                        beta,
+                        conj_dst,
+                        conj_lhs,
+                        conj_rhs,
+                        fork,
+                        domains,
+                        per_domain,
+                        member_storage,
+                    )
+                } else {
+                    super::$fallback::gemm_basic_team(
+                        m,
+                        n,
+                        k,
+                        dst,
+                        dst_cs,
+                        dst_rs,
+                        read_dst,
+                        lhs,
+                        lhs_cs,
+                        lhs_rs,
+                        rhs,
+                        rhs_cs,
+                        rhs_rs,
+                        alpha,
+                        beta,
+                        conj_dst,
+                        conj_lhs,
+                        conj_rhs,
+                        fork,
+                        domains,
+                        per_domain,
+                        member_storage,
                     )
                 }
             }
@@ -1881,6 +3009,31 @@ macro_rules! gemm_def {
             Option<&mut $crate::dyn_stack::MemStack>,
         );
 
+        type GemmTeamTy = unsafe fn(
+            usize,
+            usize,
+            usize,
+            *mut T,
+            isize,
+            isize,
+            bool,
+            *const T,
+            isize,
+            isize,
+            *const T,
+            isize,
+            isize,
+            T,
+            T,
+            bool,
+            bool,
+            bool,
+            &dyn $crate::gemm::Fork,
+            &[$crate::gemm::DomainSlot],
+            &[*mut u8],
+            &(dyn Fn(usize) -> *mut u8 + Sync),
+        );
+
         #[inline]
         fn init_gemm_fn() -> GemmTy {
             $crate::__select_gemm_fn!(gemm_basic, $sme_gate)
@@ -1889,6 +3042,11 @@ macro_rules! gemm_def {
         #[inline]
         fn init_gemm_with_stack_fn() -> GemmWithStackTy {
             $crate::__select_gemm_fn!(gemm_basic_with_stack, $sme_gate)
+        }
+
+        #[inline]
+        fn init_gemm_team_fn() -> GemmTeamTy {
+            $crate::__select_gemm_fn!(gemm_basic_team, $sme_gate)
         }
 
         static GEMM_PTR: ::core::sync::atomic::AtomicPtr<()> =
@@ -1922,6 +3080,61 @@ macro_rules! gemm_def {
                 GEMM_WITH_STACK_PTR.store(gemm_fn, ::core::sync::atomic::Ordering::Relaxed);
             }
             unsafe { ::core::mem::transmute(gemm_fn) }
+        }
+
+        static GEMM_TEAM_PTR: ::core::sync::atomic::AtomicPtr<()> =
+            ::core::sync::atomic::AtomicPtr::new(::core::ptr::null_mut());
+
+        /// `get_gemm_fn`, for the team-driven entry with caller-supplied packing memory.
+        #[inline(always)]
+        pub fn get_gemm_team_fn() -> GemmTeamTy {
+            let mut gemm_fn = GEMM_TEAM_PTR.load(::core::sync::atomic::Ordering::Relaxed);
+            if gemm_fn.is_null() {
+                gemm_fn = init_gemm_team_fn() as *mut ();
+                GEMM_TEAM_PTR.store(gemm_fn, ::core::sync::atomic::Ordering::Relaxed);
+            }
+            unsafe { ::core::mem::transmute(gemm_fn) }
+        }
+
+        /// Shape-dependent caller storage query for [`get_gemm_team_fn`]: the largest per-domain
+        /// and per-member requirements across all kernels compiled for this target.
+        pub fn gemm_team_scratch(
+            m: usize,
+            n: usize,
+            k: usize,
+            max_domain_width: usize,
+        ) -> $crate::gemm::TeamScratch {
+            #[allow(unused_mut)]
+            let mut req = scalar::gemm_team_scratch(m, n, k, max_domain_width);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                req = req.or(fma::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            #[cfg(all(feature = "x86-v4", any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                req = req.or(avx512f::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                req = req.or(neon::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_vendor = "apple",
+                feature = "apple-sme"
+            ))]
+            {
+                req = req.or(sme::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            #[cfg(all(target_arch = "aarch64", feature = "experimental-apple-amx"))]
+            {
+                req = req.or(amx::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                req = req.or(simd128::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            req
         }
 
         /// An upper bound on the stack `get_gemm_fn()` takes for an `m x n x k` product with
@@ -2072,6 +3285,31 @@ macro_rules! gemm_cplx_def {
             Option<&mut $crate::dyn_stack::MemStack>,
         );
 
+        type GemmCplxTeamTy = unsafe fn(
+            usize,
+            usize,
+            usize,
+            *mut num_complex::Complex<T>,
+            isize,
+            isize,
+            bool,
+            *const num_complex::Complex<T>,
+            isize,
+            isize,
+            *const num_complex::Complex<T>,
+            isize,
+            isize,
+            num_complex::Complex<T>,
+            num_complex::Complex<T>,
+            bool,
+            bool,
+            bool,
+            &dyn $crate::gemm::Fork,
+            &[$crate::gemm::DomainSlot],
+            &[*mut u8],
+            &(dyn Fn(usize) -> *mut u8 + Sync),
+        );
+
         fn init_gemm_cplx_fn() -> GemmCplxTy {
             $crate::__select_gemm_cplx_fn!(gemm_basic, gemm_basic_cplx, $sme_gate)
         }
@@ -2082,6 +3320,10 @@ macro_rules! gemm_cplx_def {
                 gemm_basic_cplx_with_stack,
                 $sme_gate
             )
+        }
+
+        fn init_gemm_cplx_team_fn() -> GemmCplxTeamTy {
+            $crate::__select_gemm_cplx_fn!(gemm_basic_team, gemm_basic_cplx_team, $sme_gate)
         }
 
         static GEMM_PTR: ::core::sync::atomic::AtomicPtr<()> =
@@ -2115,6 +3357,53 @@ macro_rules! gemm_cplx_def {
                 GEMM_WITH_STACK_PTR.store(gemm_fn, ::core::sync::atomic::Ordering::Relaxed);
             }
             unsafe { ::core::mem::transmute(gemm_fn) }
+        }
+
+        static GEMM_TEAM_PTR: ::core::sync::atomic::AtomicPtr<()> =
+            ::core::sync::atomic::AtomicPtr::new(::core::ptr::null_mut());
+
+        /// `get_gemm_fn`, for the team-driven entry with caller-supplied packing memory.
+        #[inline(always)]
+        pub fn get_gemm_team_fn() -> GemmCplxTeamTy {
+            let mut gemm_fn = GEMM_TEAM_PTR.load(::core::sync::atomic::Ordering::Relaxed);
+            if gemm_fn.is_null() {
+                gemm_fn = init_gemm_cplx_team_fn() as *mut ();
+                GEMM_TEAM_PTR.store(gemm_fn, ::core::sync::atomic::Ordering::Relaxed);
+            }
+            unsafe { ::core::mem::transmute(gemm_fn) }
+        }
+
+        /// Shape-dependent caller storage query for [`get_gemm_team_fn`]: the largest per-domain
+        /// and per-member requirements across all kernels compiled for this target.
+        pub fn gemm_team_scratch(
+            m: usize,
+            n: usize,
+            k: usize,
+            max_domain_width: usize,
+        ) -> $crate::gemm::TeamScratch {
+            #[allow(unused_mut)]
+            let mut req = scalar_cplx::gemm_team_scratch(m, n, k, max_domain_width);
+            #[cfg(target_arch = "aarch64")]
+            {
+                req = req.or(neonfcma::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_vendor = "apple",
+                feature = "apple-sme"
+            ))]
+            {
+                req = req.or(sme::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                req = req.or(fma_cplx::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            #[cfg(all(feature = "x86-v4", any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                req = req.or(avx512f_cplx::gemm_team_scratch(m, n, k, max_domain_width));
+            }
+            req
         }
 
         /// An upper bound on the stack `get_gemm_fn()` takes for an `m x n x k` product with
@@ -2192,4 +3481,78 @@ macro_rules! gemm_cplx_def {
         #[cfg(all(feature = "x86-v4", any(target_arch = "x86", target_arch = "x86_64")))]
         $crate::__inject_mod_cplx!(avx512f, $ty, 4 * $multiplier, V4);
     };
+}
+
+#[cfg(all(test, feature = "std"))]
+mod pack_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn pack_buffer_retains_above_l2_up_to_cap_and_drops_oversized() {
+        std::thread::spawn(|| {
+            let l2 = CACHE_INFO[1].cache_bytes;
+            let cap = pack_buf_retention_cap();
+            assert!(
+                cap >= l2 && cap >= PACK_BUF_RETENTION_CAP_FLOOR,
+                "cap={cap} must be at least L2 ({l2}) and floor ({PACK_BUF_RETENTION_CAP_FLOOR})"
+            );
+
+            // 1. Small buffer (below L2) is retained.
+            let small_req = StackReq::new_aligned::<u8>(l2 / 4, CACHELINE_ALIGN);
+            let small_ptr = {
+                let buf = PackBuffer::take(small_req);
+                buf.as_ptr() as usize
+            };
+            {
+                let buf = PackBuffer::take(small_req);
+                assert_eq!(buf.as_ptr() as usize, small_ptr, "small buffer was reused");
+            }
+
+            // 2. Large buffer above L2 and within the ceiling replaces the smaller buffer and is reused.
+            let large_size = (l2 + 1024 * 1024).min(cap - CACHELINE_ALIGN);
+            assert!(large_size > l2 && large_size <= cap);
+            let large_req = StackReq::new_aligned::<u8>(large_size, CACHELINE_ALIGN);
+            let large_ptr = {
+                let buf = PackBuffer::take(large_req);
+                buf.as_ptr() as usize
+            };
+            {
+                let buf = PackBuffer::take(large_req);
+                assert_eq!(
+                    buf.as_ptr() as usize,
+                    large_ptr,
+                    "above-L2 buffer within cap must be reused on the next call"
+                );
+            }
+            {
+                let buf = PackBuffer::take(small_req);
+                assert_eq!(
+                    buf.as_ptr() as usize,
+                    large_ptr,
+                    "smaller request must reuse the larger retained buffer"
+                );
+            }
+
+            // 3. Oversized buffer (> cap) is freed on drop and must not evict the retained buffer.
+            let oversized_req =
+                StackReq::new_aligned::<u8>(cap + 2 * CACHELINE_ALIGN, CACHELINE_ALIGN);
+            let oversized_ptr = {
+                let buf = PackBuffer::take(oversized_req);
+                assert!(buf.len() > cap);
+                buf.as_ptr() as usize
+            };
+            assert_ne!(oversized_ptr, large_ptr);
+            {
+                let buf = PackBuffer::take(large_req);
+                assert_eq!(
+                    buf.as_ptr() as usize,
+                    large_ptr,
+                    "oversized request must not be retained or evict the cached <=cap buffer"
+                );
+                assert!(buf.len() <= cap);
+            }
+        })
+        .join()
+        .unwrap();
+    }
 }
