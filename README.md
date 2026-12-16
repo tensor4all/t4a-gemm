@@ -59,13 +59,15 @@ is large enough (`PACK_BUF` and `PackBuffer`, `gemm-common/src/gemm.rs:59-132`).
   `cache.rs`) the serial path falls back to `128 * NR` columns whatever `n` is, so a
   `60 x 300` product asked for ~4 MB of packed `rhs` where ~0.6 MB is written. The number of
   column blocks, the packing work and the results are unchanged; only the request shrinks.
-- Not promised: there is no size cap. A thread keeps the largest buffer it has allocated,
-  for the life of the thread, so a thread that once ran a very large product keeps that
-  product's request (colmat#169: the `2048 x 2048 x 2048` `c64` cell measured 16.8 MB per
-  call) — nothing shrinks or releases it. A nested call on the same thread (a
-  rayon worker that takes another product while it waits) allocates its own.
-  Without `std` nothing changes. Each thread that has run a product keeps one pack buffer
-  alive afterwards, in addition to the `L2_SLAB` upstream already keeps per thread.
+- Bounded retention (#30): each thread retains up to the largest buffer it has needed up to a
+  per-thread ceiling (`max(L3, L2, 32 MiB)`), replacing the retained buffer only when a larger
+  request within the ceiling arrives. Buffers above L2 and within the ceiling are reused across
+  calls (covering e.g. `2048 x 2048` `f64` / `c64` products, ~8–17 MB); requests above the
+  ceiling are freed on drop and never evict a smaller retained buffer. A nested call on the same
+  thread (a rayon worker that takes another product while it waits) allocates its own. Without
+  `std` nothing changes. Each thread that has run a product keeps at most one pack buffer alive
+  afterwards (bounded by the ceiling), in addition to the `L2_SLAB` upstream already keeps per
+  thread.
 
 ### 3. `did_pack_lhs` sized by `ceil(min(m, mc) / MR)`, inline up to 64
 
@@ -178,6 +180,9 @@ nothing, a thread's first call and products larger than L2 included.
   whose type is unchanged.
 - `gemm::MixedRealGemmToF64`, `gemm::gemm_mixed`, `gemm::gemm_mixed_scratch` and
   `gemm::gemm_mixed_with_stack` (change 7).
+- `gemm::Fork`, `gemm::DomainSlot`, `gemm::TeamScratch`, `gemm::gemm_team` and
+  `gemm::gemm_team_scratch` (change 8; also re-exported from `gemm_common` and generated as
+  `get_gemm_team_fn` / `gemm_team_scratch` in each `gemm_def!` / `gemm_cplx_def!` module).
 
 The benchmark harness (`gemm/benches/bench.rs`) is unchanged from upstream.
 
@@ -205,6 +210,22 @@ with Rayon, the supplied stack is ignored. After process-wide kernel/cache initi
 caller-stack call allocates no per-call working memory; the first mixed call may perform that
 initialization. The destination and inputs may have row-major, column-major, padded or reversed
 strides; mixed dispatch does not swap `f32 x f64` into an unsupported `f64 x f32` transpose.
+
+### 8. Team-driven parallel entry (`gemm_team`, `gemm_team_scratch`) and vectorised LHS pack
+
+- **Vectorised LHS pack (#28):** when `lhs` has unit column stride and non-unit row stride
+  (`src_cs == 1 && src_rs != 1`), `pack_lhs` uses a register transpose under `std` instead of
+  scalar gather: NEON 4x4 `u32` on `aarch64` (`f32`, `MR % 4 == 0`), AVX2 8x8 `u32` / SSE2 4x4
+  `u32` (`f32`) and AVX2 4x4 `u64` (`f64`, `c32`, `MR % 4 == 0`) on `x86` / `x86_64`. Every
+  defined element in the packed buffer is byte-identical to `pack_generic`.
+- **Team-driven parallel GEMM (#31, NUMA workspace v1 spec §5):** `gemm::gemm_team` executes on
+  caller-supplied participants via [`Fork`] and a per-participant domain map `&[DomainSlot]`
+  (D6), using caller-supplied uninitialised `per_domain` and `member_storage(p)` buffers sized by
+  `gemm::gemm_team_scratch::<T>(m, n, k, max_domain_width)`. Columns are split across L3 domains
+  in proportion to domain width; members within a domain pack its RHS panel cooperatively,
+  synchronise via flags inside `per_domain[d]` (D7), and pack their own LHS blocks into
+  `member_storage(p)`. The entry never spawns threads, allocates, zero-fills caller storage, or
+  touches `L2_SLAB` / `PACK_BUF`. Tests: `gemm/tests/team_gemm.rs`.
 
 ### Which kernel a call takes
 

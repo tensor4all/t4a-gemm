@@ -288,6 +288,13 @@ pub unsafe fn pack_lhs<T: Copy, const N: usize, const MR: usize, S: Simd>(
     {
         return;
     }
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+    if src_cs == 1
+        && src_rs != 1
+        && x86_pack::try_pack::<T, N, MR>(m, k, dst, src, src_rs, dst_stride)
+    {
+        return;
+    }
     S::vectorize(
         #[inline(always)]
         || pack_generic::<T, N, MR>(m, k, dst, src, src_cs, src_rs, dst_stride),
@@ -406,6 +413,268 @@ mod neon_pack {
             _ => return false,
         }
         true
+    }
+}
+
+/// x86/x86_64 transposing LHS pack (t4a-gemm#28), matching [`neon_pack`]'s shape for `src_cs == 1`
+/// and `src_rs != 1`:
+/// - 4-byte elements (`f32`): 8x8 `u32` AVX2 transpose when `MR % 8 == 0`, else 4x4 `u32` SSE2
+///   transpose when `MR % 4 == 0`.
+/// - 8-byte elements (`f64`, `c32`): 4x4 `u64` AVX2 transpose when `MR % 4 == 0`.
+///
+/// Every element moves as raw integer bits (`u32` / `u64`), so the packed buffer is byte-identical
+/// to [`pack_generic`]'s on every defined element.
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
+mod x86_pack {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn pack_with<T: Copy, E: Copy, const W: usize, const N: usize, const MR: usize>(
+        m: usize,
+        k: usize,
+        mut dst: *mut T,
+        mut src: *const T,
+        src_rs: isize,
+        dst_stride: usize,
+        transpose: impl Fn(*const E, isize, *mut E, usize),
+    ) {
+        let k_vec = k / W * W;
+        let mut i = 0;
+        while i < m {
+            let width = MR.min(m - i);
+            let groups = width / W;
+            let mut kk = 0;
+            while kk < k_vec {
+                for g in 0..groups {
+                    transpose(
+                        src.wrapping_offset((g * W) as isize * src_rs)
+                            .wrapping_add(kk) as *const E,
+                        src_rs,
+                        dst.add(kk * MR + g * W) as *mut E,
+                        MR,
+                    );
+                }
+                if width < MR {
+                    for t in 0..W {
+                        for r in groups * W..width {
+                            *dst.add((kk + t) * MR + r) =
+                                *src.wrapping_offset(r as isize * src_rs).add(kk + t);
+                        }
+                        super::quick_zero::<T>(core::slice::from_raw_parts_mut(
+                            dst.add((kk + t) * MR + width) as _,
+                            MR - width,
+                        ));
+                    }
+                }
+                kk += W;
+            }
+            if k_vec < k {
+                super::pack_generic_inner_loop::<T, N, MR>(
+                    dst.add(k_vec * MR),
+                    src.wrapping_add(k_vec),
+                    src_rs,
+                    1,
+                    width,
+                    k - k_vec,
+                );
+            }
+            src = src.wrapping_offset(src_rs * MR as isize);
+            dst = dst.wrapping_add(dst_stride);
+            i += MR;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn pack_avx2_u32<T: Copy, const N: usize, const MR: usize>(
+        m: usize,
+        k: usize,
+        dst: *mut T,
+        src: *const T,
+        src_rs: isize,
+        dst_stride: usize,
+    ) {
+        pack_with::<T, u32, 8, N, MR>(
+            m,
+            k,
+            dst,
+            src,
+            src_rs,
+            dst_stride,
+            #[inline(always)]
+            |src, rs, dst, ld| {
+                let r0 = _mm256_loadu_si256(src as *const __m256i);
+                let r1 = _mm256_loadu_si256(src.wrapping_offset(rs) as *const __m256i);
+                let r2 = _mm256_loadu_si256(src.wrapping_offset(2 * rs) as *const __m256i);
+                let r3 = _mm256_loadu_si256(src.wrapping_offset(3 * rs) as *const __m256i);
+                let r4 = _mm256_loadu_si256(src.wrapping_offset(4 * rs) as *const __m256i);
+                let r5 = _mm256_loadu_si256(src.wrapping_offset(5 * rs) as *const __m256i);
+                let r6 = _mm256_loadu_si256(src.wrapping_offset(6 * rs) as *const __m256i);
+                let r7 = _mm256_loadu_si256(src.wrapping_offset(7 * rs) as *const __m256i);
+
+                let t0 = _mm256_unpacklo_epi32(r0, r1);
+                let t1 = _mm256_unpackhi_epi32(r0, r1);
+                let t2 = _mm256_unpacklo_epi32(r2, r3);
+                let t3 = _mm256_unpackhi_epi32(r2, r3);
+                let t4 = _mm256_unpacklo_epi32(r4, r5);
+                let t5 = _mm256_unpackhi_epi32(r4, r5);
+                let t6 = _mm256_unpacklo_epi32(r6, r7);
+                let t7 = _mm256_unpackhi_epi32(r6, r7);
+
+                let u0 = _mm256_unpacklo_epi64(t0, t2);
+                let u1 = _mm256_unpackhi_epi64(t0, t2);
+                let u2 = _mm256_unpacklo_epi64(t1, t3);
+                let u3 = _mm256_unpackhi_epi64(t1, t3);
+                let u4 = _mm256_unpacklo_epi64(t4, t6);
+                let u5 = _mm256_unpackhi_epi64(t4, t6);
+                let u6 = _mm256_unpacklo_epi64(t5, t7);
+                let u7 = _mm256_unpackhi_epi64(t5, t7);
+
+                _mm256_storeu_si256(dst as *mut __m256i, _mm256_permute2x128_si256(u0, u4, 0x20));
+                _mm256_storeu_si256(
+                    dst.add(ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(u1, u5, 0x20),
+                );
+                _mm256_storeu_si256(
+                    dst.add(2 * ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(u2, u6, 0x20),
+                );
+                _mm256_storeu_si256(
+                    dst.add(3 * ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(u3, u7, 0x20),
+                );
+                _mm256_storeu_si256(
+                    dst.add(4 * ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(u0, u4, 0x31),
+                );
+                _mm256_storeu_si256(
+                    dst.add(5 * ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(u1, u5, 0x31),
+                );
+                _mm256_storeu_si256(
+                    dst.add(6 * ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(u2, u6, 0x31),
+                );
+                _mm256_storeu_si256(
+                    dst.add(7 * ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(u3, u7, 0x31),
+                );
+            },
+        );
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn pack_sse2_u32<T: Copy, const N: usize, const MR: usize>(
+        m: usize,
+        k: usize,
+        dst: *mut T,
+        src: *const T,
+        src_rs: isize,
+        dst_stride: usize,
+    ) {
+        pack_with::<T, u32, 4, N, MR>(
+            m,
+            k,
+            dst,
+            src,
+            src_rs,
+            dst_stride,
+            #[inline(always)]
+            |src, rs, dst, ld| {
+                let r0 = _mm_loadu_si128(src as *const __m128i);
+                let r1 = _mm_loadu_si128(src.wrapping_offset(rs) as *const __m128i);
+                let r2 = _mm_loadu_si128(src.wrapping_offset(2 * rs) as *const __m128i);
+                let r3 = _mm_loadu_si128(src.wrapping_offset(3 * rs) as *const __m128i);
+
+                let t0 = _mm_unpacklo_epi32(r0, r1);
+                let t1 = _mm_unpackhi_epi32(r0, r1);
+                let t2 = _mm_unpacklo_epi32(r2, r3);
+                let t3 = _mm_unpackhi_epi32(r2, r3);
+
+                _mm_storeu_si128(dst as *mut __m128i, _mm_unpacklo_epi64(t0, t2));
+                _mm_storeu_si128(dst.add(ld) as *mut __m128i, _mm_unpackhi_epi64(t0, t2));
+                _mm_storeu_si128(dst.add(2 * ld) as *mut __m128i, _mm_unpacklo_epi64(t1, t3));
+                _mm_storeu_si128(dst.add(3 * ld) as *mut __m128i, _mm_unpackhi_epi64(t1, t3));
+            },
+        );
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn pack_avx2_u64<T: Copy, const N: usize, const MR: usize>(
+        m: usize,
+        k: usize,
+        dst: *mut T,
+        src: *const T,
+        src_rs: isize,
+        dst_stride: usize,
+    ) {
+        pack_with::<T, u64, 4, N, MR>(
+            m,
+            k,
+            dst,
+            src,
+            src_rs,
+            dst_stride,
+            #[inline(always)]
+            |src, rs, dst, ld| {
+                let r0 = _mm256_loadu_si256(src as *const __m256i);
+                let r1 = _mm256_loadu_si256(src.wrapping_offset(rs) as *const __m256i);
+                let r2 = _mm256_loadu_si256(src.wrapping_offset(2 * rs) as *const __m256i);
+                let r3 = _mm256_loadu_si256(src.wrapping_offset(3 * rs) as *const __m256i);
+
+                let t0 = _mm256_unpacklo_epi64(r0, r1);
+                let t1 = _mm256_unpackhi_epi64(r0, r1);
+                let t2 = _mm256_unpacklo_epi64(r2, r3);
+                let t3 = _mm256_unpackhi_epi64(r2, r3);
+
+                _mm256_storeu_si256(dst as *mut __m256i, _mm256_permute2x128_si256(t0, t2, 0x20));
+                _mm256_storeu_si256(
+                    dst.add(ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(t1, t3, 0x20),
+                );
+                _mm256_storeu_si256(
+                    dst.add(2 * ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(t0, t2, 0x31),
+                );
+                _mm256_storeu_si256(
+                    dst.add(3 * ld) as *mut __m256i,
+                    _mm256_permute2x128_si256(t1, t3, 0x31),
+                );
+            },
+        );
+    }
+
+    /// Packs and returns `true` if the element size, `MR`, and detected ISA suit the register
+    /// transpose; returns `false` without touching `dst` otherwise.
+    #[inline(always)]
+    pub unsafe fn try_pack<T: Copy, const N: usize, const MR: usize>(
+        m: usize,
+        k: usize,
+        dst: *mut T,
+        src: *const T,
+        src_rs: isize,
+        dst_stride: usize,
+    ) -> bool {
+        match core::mem::size_of::<T>() {
+            4 => {
+                if MR.is_multiple_of(8) && crate::feature_detected!("avx2") {
+                    pack_avx2_u32::<T, N, MR>(m, k, dst, src, src_rs, dst_stride);
+                    true
+                } else if MR.is_multiple_of(4) && crate::feature_detected!("sse2") {
+                    pack_sse2_u32::<T, N, MR>(m, k, dst, src, src_rs, dst_stride);
+                    true
+                } else {
+                    false
+                }
+            }
+            8 if MR.is_multiple_of(4) && crate::feature_detected!("avx2") => {
+                pack_avx2_u64::<T, N, MR>(m, k, dst, src, src_rs, dst_stride);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -687,11 +956,21 @@ mod tests {
         check::<f32, 4, 8>(f32s);
         check::<f32, 4, 12>(f32s);
         check::<f32, 4, 16>(f32s);
+        check::<f32, 8, 32>(f32s);
         check::<f32, 4, 10>(f32s); // MR % 4 != 0: scalar fallback
-                                   // 8- and 16-byte elements stay on the scalar path; the check pins that they still agree
         check::<f64, 2, 4>(f64s);
-        check::<f64, 2, 8>(f64s);
+        check::<f64, 4, 8>(f64s);
+        check::<f64, 8, 24>(f64s);
+        check::<f64, 2, 6>(f64s); // MR % 4 != 0: scalar fallback
         check::<crate::gemm::c32, 2, 4>(|i| crate::gemm::c32 {
+            re: f32s(i),
+            im: f32s(i + 1),
+        });
+        check::<crate::gemm::c32, 4, 8>(|i| crate::gemm::c32 {
+            re: f32s(i),
+            im: f32s(i + 1),
+        });
+        check::<crate::gemm::c32, 8, 16>(|i| crate::gemm::c32 {
             re: f32s(i),
             im: f32s(i + 1),
         });

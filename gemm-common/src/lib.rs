@@ -39,6 +39,7 @@ pub mod simd;
 pub mod sme_thresholds;
 
 pub use dyn_stack;
+pub use gemm::{DomainSlot, Fork, TeamScratch};
 pub use pulp;
 
 #[derive(Copy, Clone, Debug)]

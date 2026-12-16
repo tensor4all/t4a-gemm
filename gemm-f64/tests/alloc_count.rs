@@ -350,4 +350,44 @@ fn warm_generic_gemm_does_not_allocate() {
             .all(|(a, b)| a.to_bits() == b.to_bits()),
         "the retained packing buffer changed a result"
     );
+
+    // t4a-gemm#30 contract: two consecutive large products (> L2, within the retention ceiling)
+    // on a fresh thread (after L2_SLAB warmup) must allocate the packing buffer exactly once.
+    let l2 = gemm_common::cache::CACHE_INFO[1].cache_bytes;
+    for &par in &parallelisms {
+        let (first_allocs, first_bytes, second_allocs, second_bytes) =
+            std::thread::spawn(move || {
+                let warm = Case {
+                    m: 48,
+                    n: 48,
+                    k: 48,
+                    lhs_colmajor: true,
+                    dst_colmajor: true,
+                    rhs_colmajor: false,
+                };
+                let mut warm_ops = operands(&warm);
+                count(&warm, &mut warm_ops, par);
+
+                let mut ops = operands(&PACKED_RHS);
+                ops.dst.fill(0.0);
+                let (a1, b1) = count(&PACKED_RHS, &mut ops, par);
+                ops.dst.fill(0.0);
+                let (a2, b2) = count(&PACKED_RHS, &mut ops, par);
+                (a1, b1, a2, b2)
+            })
+            .join()
+            .unwrap();
+        assert!(
+            first_bytes > l2,
+            "{par:?}: expected large pack buffer (> L2={l2}), got {first_bytes} bytes"
+        );
+        assert_eq!(
+            first_allocs, 1,
+            "{par:?}: first large product should allocate its pack buffer once, got {first_allocs}"
+        );
+        assert_eq!(
+            second_allocs, 0,
+            "{par:?}: second consecutive large product must reuse the retained pack buffer, got {second_allocs} allocs ({second_bytes} bytes)"
+        );
+    }
 }
