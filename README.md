@@ -7,7 +7,7 @@ Playground for testing high performance matrix multiplication.
 These crates are upstream `gemm` at commit `86102c5` (0.19.0) plus the changes
 below, republished under `t4a-*` names. If you are deciding whether to depend on
 this fork rather than upstream, this section lists every difference in behaviour
-and public API as of `t4a-gemm-common` 0.20.4. `git diff 86102c5 HEAD` is the
+and public API as of `t4a-gemm-common` 0.21.0. `git diff 86102c5 HEAD` is the
 authority; code not listed here is upstream's. Upstream has no commits after
 `86102c5`, so the fork does not lag behind it.
 
@@ -160,7 +160,7 @@ nothing, a thread's first call and products larger than L2 included.
 ### 6. Public API differences
 
 - Crate names are `t4a-gemm`, `t4a-gemm-common`, `t4a-gemm-f16`, `-f32`,
-  `-f64`, `-c32` and `-c64`, at 0.20.x; the library names are upstream's
+  `-f64`, `-c32` and `-c64`, at 0.21.x; the library names are upstream's
   (`gemm`, `gemm_common`, `gemm_f64`, ...), so with
   `gemm = { package = "t4a-gemm", ... }` the `use` paths do not change.
 - `apple-sme` is a default feature of `t4a-gemm`, `-f32`, `-f64`, `-c32` and
