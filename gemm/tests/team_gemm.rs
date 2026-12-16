@@ -1016,6 +1016,11 @@ fn check_zero_alloc_first_call<T: Scalar>(domains: &[DomainSlot], num_domains: u
     // Fresh worker pool per check: none of its threads have ever run GEMM before, so any touch
     // to `L2_SLAB` or `PACK_BUF` would immediately allocate and fail this assertion.
     let pool = PersistentPoolFork::new(domains.len());
+    // One uncounted no-op round first. On Apple targets `std`'s pthread-backed `Mutex` and
+    // `Condvar` (inside `Barrier`) box their pthread object on first use, so the pool's own
+    // first `run` allocates on whichever thread gets there first. The no-op touches neither
+    // `L2_SLAB` nor `PACK_BUF`, so the worker threads stay fresh for GEMM.
+    pool.run(&|_| {});
 
     for &(m, n, k) in &shapes {
         let mut rng = Rng(77);
