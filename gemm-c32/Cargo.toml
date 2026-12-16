@@ -1,6 +1,6 @@
 [package]
 name = "t4a-gemm-c32"
-version = "0.20.1"
+version = "0.21.0"
 edition = "2021"
 authors = ["sarah <>"]
 description = "Playground for matrix multiplication algorithms -- tensor4all fork: Apple Silicon SME behind a measured size gate, a per-thread packing buffer shared across calls, and the t4a-* rename"
@@ -22,7 +22,7 @@ num-traits = { workspace = true, default-features = false }
 num-complex = { workspace = true, default-features = false }
 paste = { workspace = true }
 
-gemm-common = { package = "t4a-gemm-common", version = "0.20.1", default-features = false, path = "../gemm-common" }
+gemm-common = { package = "t4a-gemm-common", version = "0.21.0", default-features = false, path = "../gemm-common" }
 
 [features]
 default = ["std", "rayon", "apple-sme"]

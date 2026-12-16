@@ -1,6 +1,6 @@
 [package]
 name = "t4a-gemm-common"
-version = "0.20.4"
+version = "0.21.0"
 edition = "2021"
 authors = ["sarah <>"]
 description = "Playground for matrix multiplication algorithms -- tensor4all fork: Apple Silicon SME behind a measured size gate, a per-thread packing buffer shared across calls, and the t4a-* rename"
