@@ -197,3 +197,34 @@ fn scale_follows_depth_block_reduction() {
     }
     assert_eq!(out, c64::new(5.0, -3.0));
 }
+
+#[test]
+fn overflowing_real_block_does_not_poison_imaginary_sum() {
+    let mut lhs = [c64::new(0.0, 0.0); 513];
+    lhs[0] = c64::new(f64::MAX, 1.0);
+    lhs[1] = c64::new(f64::MAX, 2.0);
+    lhs[512] = c64::new(0.0, 3.0);
+    let rhs = [1.0; 513];
+    let mut out = c64::new(0.0, 5.0);
+    unsafe {
+        gemm_mixed_c64(
+            1,
+            1,
+            513,
+            &mut out,
+            1,
+            1,
+            true,
+            lhs.as_ptr(),
+            1,
+            1,
+            rhs.as_ptr(),
+            1,
+            1,
+            1.0,
+            0.5,
+            Parallelism::None,
+        );
+    }
+    assert_eq!(out, c64::new(f64::INFINITY, 8.0));
+}
