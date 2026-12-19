@@ -180,6 +180,8 @@ nothing, a thread's first call and products larger than L2 included.
   whose type is unchanged.
 - `gemm::MixedRealGemmToF64`, `gemm::gemm_mixed`, `gemm::gemm_mixed_scratch` and
   `gemm::gemm_mixed_with_stack` (change 7).
+- `gemm::MixedComplexGemmToC64`, `gemm::gemm_mixed_c64`, `gemm::gemm_mixed_c64_scratch`
+  and `gemm::gemm_mixed_c64_with_stack` support `c64 x f64 -> c64` with real scales.
 - `gemm::Fork`, `gemm::DomainSlot`, `gemm::TeamScratch`, `gemm::gemm_team` and
   `gemm::gemm_team_scratch` (change 8; also re-exported from `gemm_common` and generated as
   `get_gemm_team_fn` / `gemm_team_scratch` in each `gemm_def!` / `gemm_cplx_def!` module).

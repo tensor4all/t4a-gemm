@@ -831,52 +831,86 @@ unsafe fn pack_convert<Src: Copy + Into<T>, T: Copy, const DST_WIDTH: usize>(
     }
 }
 
-impl PackOperand<f64> for f32 {
-    #[inline(never)]
-    unsafe fn pack_lhs<S: Simd, const N: usize, const MR: usize>(
-        _: S,
-        m: usize,
-        k: usize,
-        dst: crate::Ptr<f64>,
-        src: crate::Ptr<Self>,
-        src_cs: isize,
-        src_rs: isize,
-        dst_stride: usize,
-    ) {
-        let dst = dst.0;
-        let src = src.0;
-        S::vectorize(
-            #[inline(always)]
-            || pack_convert::<Self, f64, MR>(m, k, dst, src, src_cs, src_rs, dst_stride),
-        );
-    }
+macro_rules! impl_pack_convert {
+    ($src:ty => $dst:ty) => {
+        impl PackOperand<$dst> for $src {
+            #[inline(never)]
+            unsafe fn pack_lhs<S: Simd, const N: usize, const MR: usize>(
+                _: S,
+                m: usize,
+                k: usize,
+                dst: crate::Ptr<$dst>,
+                src: crate::Ptr<Self>,
+                src_cs: isize,
+                src_rs: isize,
+                dst_stride: usize,
+            ) {
+                let dst = dst.0;
+                let src = src.0;
+                S::vectorize(
+                    #[inline(always)]
+                    || pack_convert::<Self, $dst, MR>(m, k, dst, src, src_cs, src_rs, dst_stride),
+                );
+            }
 
-    #[inline(never)]
-    unsafe fn pack_rhs<S: Simd, const N: usize, const NR: usize>(
-        _: S,
-        n: usize,
-        k: usize,
-        dst: crate::Ptr<f64>,
-        src: crate::Ptr<Self>,
-        src_cs: isize,
-        src_rs: isize,
-        dst_stride: usize,
-    ) {
-        let dst = dst.0;
-        let src = src.0;
-        // Match the homogeneous RHS orientation: depth advances by the original `src_rs`,
-        // while each packed N-wide row advances by the original `src_cs`.
-        S::vectorize(
-            #[inline(always)]
-            || pack_convert::<Self, f64, NR>(n, k, dst, src, src_rs, src_cs, dst_stride),
-        );
-    }
+            #[inline(never)]
+            unsafe fn pack_rhs<S: Simd, const N: usize, const NR: usize>(
+                _: S,
+                n: usize,
+                k: usize,
+                dst: crate::Ptr<$dst>,
+                src: crate::Ptr<Self>,
+                src_cs: isize,
+                src_rs: isize,
+                dst_stride: usize,
+            ) {
+                let dst = dst.0;
+                let src = src.0;
+                // Depth advances by src_rs; lanes within a packed row advance by src_cs.
+                S::vectorize(
+                    #[inline(always)]
+                    || pack_convert::<Self, $dst, NR>(n, k, dst, src, src_rs, src_cs, dst_stride),
+                );
+            }
+        }
+    };
 }
+
+impl_pack_convert!(f32 => f64);
+impl_pack_convert!(f64 => crate::gemm::c64);
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::simd::Scalar;
+
+    #[test]
+    fn real_rhs_promotes_exactly_to_complex_panels() {
+        use crate::{gemm::c64, Ptr};
+        let src = [f64::MIN_POSITIVE, f64::MAX, -0.0, -f64::MAX];
+        let guard = c64::new(11.0, 22.0);
+        let mut dst = [guard; 7];
+        unsafe {
+            <f64 as PackOperand<c64>>::pack_rhs::<Scalar, 1, 3>(
+                Scalar,
+                2,
+                2,
+                Ptr(dst.as_mut_ptr()),
+                Ptr(src.as_ptr().add(1).cast_mut()),
+                -1,
+                2,
+                6,
+            );
+        }
+        for (got, want) in dst[..6]
+            .iter()
+            .zip([src[1], src[0], 0.0, src[3], src[2], 0.0])
+        {
+            assert_eq!(got.re.to_bits(), want.to_bits());
+            assert_eq!(got.im.to_bits(), 0.0_f64.to_bits());
+        }
+        assert_eq!(dst[6], guard);
+    }
 
     /// `pack_lhs` (which takes the NEON transposing path on aarch64 when it applies) must write
     /// the same bytes as the scalar `pack_generic` in every element the packed panels define and
