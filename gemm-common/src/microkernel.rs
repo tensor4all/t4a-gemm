@@ -1,3 +1,7 @@
+/// Request an unscaled overwrite from the ordinary complex microkernel.
+#[doc(hidden)]
+pub const COMPLEX_UNSCALED_OVERWRITE: u8 = 3;
+
 pub type MicroKernelFn<T> = unsafe fn(
     usize,
     usize,
@@ -1356,6 +1360,18 @@ macro_rules! microkernel_cplx {
                         *accum = conj(*accum);
                     }});
                 }});
+            }
+
+            // The mixed driver reduces the raw block results before applying its scale.
+            if alpha_status == $crate::microkernel::COMPLEX_UNSCALED_OVERWRITE {
+                let src = accum_storage.as_ptr().cast::<num_complex::Complex<T>>();
+                for j in 0..n {
+                    for i in 0..m {
+                        dst.offset(j as isize * dst_cs + i as isize * dst_rs)
+                            .write(*src.add(j * $mr_div_n * CPLX_N + i));
+                    }
+                }
+                return;
             }
 
             if m == $mr_div_n * CPLX_N && n == $nr && dst_rs == 1 {

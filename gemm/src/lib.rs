@@ -2,6 +2,11 @@
 #![warn(rust_2018_idioms)]
 
 mod gemm;
+mod mixed_c64;
+
+pub use mixed_c64::{
+    gemm_mixed_c64, gemm_mixed_c64_scratch, gemm_mixed_c64_with_stack, MixedComplexGemmToC64,
+};
 
 #[cfg(feature = "f16")]
 pub use crate::gemm::f16;

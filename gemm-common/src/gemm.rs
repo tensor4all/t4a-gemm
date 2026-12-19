@@ -77,11 +77,12 @@ thread_local! {
 /// allocates its own, so two live calls never share one: there is no `RefCell` to panic on and
 /// no aliasing to reason about.
 #[cfg(feature = "std")]
-struct PackBuffer(Option<dyn_stack::MemBuffer>);
+#[doc(hidden)]
+pub struct PackBuffer(Option<dyn_stack::MemBuffer>);
 
 #[cfg(feature = "std")]
 impl PackBuffer {
-    fn take(req: StackReq) -> Self {
+    pub fn take(req: StackReq) -> Self {
         // `align_bytes() == 0` is dyn-stack's overflow marker; `MemBuffer::new` reports it.
         if req.align_bytes() != 0 {
             if let Ok(Some(mut buf)) = PACK_BUF.try_with(|slot| slot.take()) {
