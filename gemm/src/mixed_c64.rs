@@ -50,7 +50,8 @@ where
 }
 
 /// Computes `dst = old_scale * dst + product_scale * (lhs * rhs)` using complex arithmetic.
-/// The real RHS is promoted while packing. If `read_dst` is false or `old_scale` is zero,
+/// Each real RHS scalar multiplies the two complex components independently.
+/// If `read_dst` is false or `old_scale` is zero,
 /// the destination is not read. An empty product has no effect; zero depth omits the product term.
 ///
 /// ```compile_fail
@@ -226,7 +227,7 @@ unsafe fn dispatch<Lhs: 'static, Rhs: 'static>(
     Ok(())
 }
 
-unsafe fn blocked<Lhs: PackOperand<c64>, Rhs: PackOperand<c64>>(
+unsafe fn blocked<Lhs: PackOperand<c64>, Rhs: PackOperand<f64>>(
     m: usize,
     n: usize,
     k: usize,
@@ -312,7 +313,7 @@ fn with_panels(req: StackReq, k: usize, stack: Option<&mut MemStack>, f: impl Fn
     f(panel.as_mut_ptr().cast());
 }
 
-unsafe fn tiles<Lhs: PackOperand<c64>, Rhs: PackOperand<c64>>(
+unsafe fn tiles<Lhs: PackOperand<c64>, Rhs: PackOperand<f64>>(
     m: usize,
     n: usize,
     k: usize,
@@ -332,15 +333,16 @@ unsafe fn tiles<Lhs: PackOperand<c64>, Rhs: PackOperand<c64>>(
     panel: *mut c64,
 ) {
     let zero = c64::new(0.0, 0.0);
-    let packed_rhs = panel.add(MR * k.min(KC));
+    // The remaining complex slots have enough space and alignment for the real panel.
+    let packed_rhs = panel.add(MR * k.min(KC)).cast::<f64>();
     for col in lo..hi {
         let j = col * NR;
         let nc = (n - j).min(NR);
         for i in (0..m).step_by(MR) {
             let mc = (m - i).min(MR);
             let mut acc = [zero; MR * NR];
-            let mut block = [zero; MR * NR];
             for p in (0..k).step_by(KC) {
+                let mut block = [zero; MR * NR];
                 let depth = (k - p).min(KC);
                 let a = lhs.0.wrapping_offset(
                     (p as isize)
@@ -362,12 +364,6 @@ unsafe fn tiles<Lhs: PackOperand<c64>, Rhs: PackOperand<c64>>(
                     lhs_rs,
                     MR * depth,
                 );
-                // The full-height kernel loads both lanes even for a one-row tail.
-                if mc != MR {
-                    for d in 0..depth {
-                        panel.add(d * MR + 1).write(zero);
-                    }
-                }
                 Rhs::pack_rhs::<Scalar, 1, NR>(
                     Scalar,
                     nc,
@@ -378,26 +374,16 @@ unsafe fn tiles<Lhs: PackOperand<c64>, Rhs: PackOperand<c64>>(
                     rhs_rs,
                     NR * depth,
                 );
-                gemm_c64::microkernel::scalar::f64::x2x4(
-                    mc,
-                    nc,
-                    depth,
-                    block.as_mut_ptr(),
-                    panel,
-                    packed_rhs,
-                    MR as isize,
-                    1,
-                    MR as isize,
-                    NR as isize,
-                    1,
-                    zero,
-                    c64::new(1.0, 0.0),
-                    gemm_common::microkernel::COMPLEX_UNSCALED_OVERWRITE,
-                    false,
-                    false,
-                    false,
-                    panel,
-                );
+                for d in 0..depth {
+                    for col in 0..nc {
+                        let scale = packed_rhs.add(d * NR + col).read();
+                        for row in 0..mc {
+                            let value = panel.add(d * MR + row).read();
+                            // Complex-by-real multiplication has no imaginary cross terms.
+                            block[col * MR + row] += value * scale;
+                        }
+                    }
+                }
                 for col in 0..nc {
                     for row in 0..mc {
                         let idx = col * MR + row;
