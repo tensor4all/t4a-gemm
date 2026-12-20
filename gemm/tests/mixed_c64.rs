@@ -50,6 +50,42 @@ fn negative_infinity_times_one() {
 }
 
 #[test]
+fn infinite_real_rhs_preserves_both_components() {
+    for rhs in [f64::INFINITY, f64::NEG_INFINITY] {
+        let result = mixed_product(c64::new(1.0, -2.0), rhs);
+        assert_eq!(result.re.to_bits(), rhs.to_bits());
+        assert_eq!(result.im.to_bits(), (-rhs).to_bits());
+    }
+}
+
+#[test]
+fn real_scales_do_not_mix_complex_components() {
+    let mut dst = c64::new(f64::INFINITY, 2.0);
+    let lhs = c64::new(f64::INFINITY, 3.0);
+    unsafe {
+        gemm_mixed_c64(
+            1,
+            1,
+            1,
+            &mut dst,
+            1,
+            1,
+            true,
+            &lhs,
+            1,
+            1,
+            &1.0_f64,
+            1,
+            1,
+            2.0,
+            3.0,
+            Parallelism::None,
+        );
+    }
+    assert_eq!(dst, c64::new(f64::INFINITY, 13.0));
+}
+
+#[test]
 fn finite_product_preserves_bits() {
     let result = mixed_product(c64::new(f64::from_bits(1), 1.25), -0.5);
     assert_eq!(result.re.to_bits(), 0.0_f64.to_bits());
