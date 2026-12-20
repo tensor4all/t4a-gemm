@@ -59,6 +59,15 @@ fn infinite_real_rhs_preserves_both_components() {
 }
 
 #[test]
+fn infinite_lhs_times_infinite_rhs_preserves_both_components() {
+    for rhs in [f64::INFINITY, f64::NEG_INFINITY] {
+        let result = mixed_product(c64::new(f64::INFINITY, -2.0), rhs);
+        assert_eq!(result.re.to_bits(), rhs.to_bits());
+        assert_eq!(result.im.to_bits(), (-rhs).to_bits());
+    }
+}
+
+#[test]
 fn real_scales_do_not_mix_complex_components() {
     let mut dst = c64::new(f64::INFINITY, 2.0);
     let lhs = c64::new(f64::INFINITY, 3.0);
