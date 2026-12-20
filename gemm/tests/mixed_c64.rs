@@ -4,6 +4,110 @@ use gemm::{
     gemm_mixed_c64, gemm_mixed_c64_scratch, gemm_mixed_c64_with_stack, Parallelism,
 };
 
+fn mixed_product(lhs: c64, rhs: f64) -> c64 {
+    let mut dst = c64::new(0.0, 0.0);
+    unsafe {
+        gemm_mixed_c64(
+            1,
+            1,
+            1,
+            &mut dst,
+            1,
+            1,
+            false,
+            &lhs,
+            1,
+            1,
+            &rhs,
+            1,
+            1,
+            0.0,
+            1.0,
+            Parallelism::None,
+        );
+    }
+    dst
+}
+
+#[test]
+fn positive_infinity_times_one() {
+    let lhs = c64::new(f64::INFINITY, 1.0);
+    assert_eq!(mixed_product(lhs, 1.0), lhs);
+}
+
+#[test]
+fn positive_infinity_times_negative_two() {
+    assert_eq!(
+        mixed_product(c64::new(f64::INFINITY, 1.0), -2.0),
+        c64::new(f64::NEG_INFINITY, -2.0),
+    );
+}
+
+#[test]
+fn negative_infinity_times_one() {
+    let lhs = c64::new(f64::NEG_INFINITY, 1.0);
+    assert_eq!(mixed_product(lhs, 1.0), lhs);
+}
+
+#[test]
+fn infinite_real_rhs_preserves_both_components() {
+    for rhs in [f64::INFINITY, f64::NEG_INFINITY] {
+        let result = mixed_product(c64::new(1.0, -2.0), rhs);
+        assert_eq!(result.re.to_bits(), rhs.to_bits());
+        assert_eq!(result.im.to_bits(), (-rhs).to_bits());
+    }
+}
+
+#[test]
+fn infinite_lhs_times_infinite_rhs_preserves_both_components() {
+    for rhs in [f64::INFINITY, f64::NEG_INFINITY] {
+        let result = mixed_product(c64::new(f64::INFINITY, -2.0), rhs);
+        assert_eq!(result.re.to_bits(), rhs.to_bits());
+        assert_eq!(result.im.to_bits(), (-rhs).to_bits());
+    }
+}
+
+#[test]
+fn real_scales_do_not_mix_complex_components() {
+    let mut dst = c64::new(f64::INFINITY, 2.0);
+    let lhs = c64::new(f64::INFINITY, 3.0);
+    unsafe {
+        gemm_mixed_c64(
+            1,
+            1,
+            1,
+            &mut dst,
+            1,
+            1,
+            true,
+            &lhs,
+            1,
+            1,
+            &1.0_f64,
+            1,
+            1,
+            2.0,
+            3.0,
+            Parallelism::None,
+        );
+    }
+    assert_eq!(dst, c64::new(f64::INFINITY, 13.0));
+}
+
+#[test]
+fn finite_product_preserves_bits() {
+    let result = mixed_product(c64::new(f64::from_bits(1), 1.25), -0.5);
+    assert_eq!(result.re.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(result.im.to_bits(), (-0.625_f64).to_bits());
+}
+
+#[test]
+fn nan_imaginary_does_not_poison_real() {
+    let result = mixed_product(c64::new(1.25, f64::NAN), -2.0);
+    assert_eq!(result.re, -2.5);
+    assert!(result.im.is_nan());
+}
+
 #[test]
 fn blocked_product_matches_reference() {
     let (m, n, k) = (3, 5, 1031);
