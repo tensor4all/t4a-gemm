@@ -537,6 +537,80 @@ pub fn gemm_team_scratch_generic<T, const MR: usize, const NR: usize>(
     }
 }
 
+/// An upper bound on
+/// [`gemm_team_scratch_generic::<T, MR, NR>(m, n, k, max_domain_width)`](gemm_team_scratch_generic)
+/// that is monotone in `m`, `n`, `k` and `max_domain_width`, computed in O(1) without the
+/// blocking.
+///
+/// [`gemm_team_scratch_generic`] is not monotone: `block_params` changes branch above
+/// `m, n <= 64`, `mc` falls as `kc` rises, and `kernel_kc` cuts `k` into chunks of equal size.
+/// A caller that sizes one per-domain and per-member workspace for several products from their
+/// largest dimensions uses this instead:
+///
+/// - `kc <= min(k, kc_cap)`, with `kc_cap` = [`kernel_kc_cap`](crate::cache::kernel_kc_cap);
+/// - packed LHS (`per_member`): at most `min(kc * ceil(min(m, 64) / MR) * MR, L2 / sizeof)` on
+///   the small-size branch (`m' <= 64 && n' <= 64`), and at most
+///   `min(kc * min(ceil(m / MR) * MR, 8 * MR), ((l2_assoc - 2).max(1) * L2) / (l2_assoc * sizeof))`
+///   on the `kernel_params` branch (no prepacked LHS in `gemm_team`);
+/// - packed RHS (`per_domain`): when `L3 == 0`, at most `kc * min(ceil(n / NR) * NR, 128 * NR)`;
+///   when `L3 > 0`, the larger of `kc * ceil(min(n, 64) / NR) * NR` (small-size branch) and
+///   `min(kc * ceil(n / NR) * NR, ((l3_assoc - 1) * L3 / l3_assoc) / sizeof)` (`kernel_params`
+///   branch).
+///
+/// Every term is monotone in `m`, `n` and `k` and capped by a constant of `T`, the kernel and
+/// the host's caches, reached at `(usize::MAX, usize::MAX, usize::MAX)`.
+pub fn gemm_team_scratch_bound_generic<T, const MR: usize, const NR: usize>(
+    kc_cap: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    max_domain_width: usize,
+) -> TeamScratch {
+    if m == 0 || n == 0 || k == 0 {
+        return TeamScratch::EMPTY;
+    }
+    let sizeof = core::mem::size_of::<T>();
+    let info = *CACHE_INFO;
+    let kc = kc_cap.min(k);
+
+    let l2_bytes = info[1].cache_bytes;
+    let l2_assoc = info[1].associativity.max(2);
+    let l2_elems = l2_bytes / sizeof;
+    let lhs_l2_cap = ((l2_assoc - 2).max(1) as u128 * l2_bytes as u128
+        / (l2_assoc as u128 * sizeof as u128)) as usize;
+    let lhs_small = kc.saturating_mul(round_up_sat(m.min(64), MR)).min(l2_elems);
+    let lhs_large = kc
+        .saturating_mul(round_up_sat(m, MR).min(8 * MR))
+        .min(lhs_l2_cap);
+    let packed_lhs = lhs_small.max(lhs_large);
+
+    let l3_bytes = info[2].cache_bytes;
+    let rhs = if l3_bytes == 0 {
+        kc.saturating_mul(round_up_sat(n, NR).min(128 * NR))
+    } else {
+        let l3_assoc = info[2].associativity.max(2);
+        let rhs_l3_cap = ((((l3_assoc - 1) as u128 * l3_bytes as u128) / l3_assoc as u128)
+            / sizeof as u128) as usize;
+        let rhs_small = kc.saturating_mul(round_up_sat(n.min(64), NR));
+        let rhs_large = kc.saturating_mul(round_up_sat(n, NR)).min(rhs_l3_cap);
+        rhs_small.max(rhs_large)
+    };
+
+    let barrier_bytes = if max_domain_width > 1 {
+        CACHELINE_ALIGN
+    } else {
+        0
+    };
+    let per_domain = StackReq::new_aligned::<u8>(CACHELINE_ALIGN + barrier_bytes, CACHELINE_ALIGN)
+        .and(StackReq::new_aligned::<T>(rhs, CACHELINE_ALIGN));
+    let per_member = StackReq::new_aligned::<u8>(CACHELINE_ALIGN, CACHELINE_ALIGN)
+        .and(StackReq::new_aligned::<T>(packed_lhs, CACHELINE_ALIGN));
+    TeamScratch {
+        per_domain,
+        per_member,
+    }
+}
+
 /// Aligns `ptr` up to `align` (a power of two) while preserving pointer provenance.
 #[inline(always)]
 fn align_up_ptr(ptr: *mut u8, align: usize) -> *mut u8 {
@@ -2326,8 +2400,7 @@ macro_rules! __inject_mod {
                 $crate::gemm::gemm_scratch_generic::<$ty, { MR_DIV_N * N }, NR>(m, n, k)
             }
 
-            /// A bound on [`gemm_scratch`] that is monotone in `m`, `n` and `k`.
-            pub fn gemm_scratch_bound(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
+            fn kc_cap() -> usize {
                 const MR: usize = MR_DIV_N * N;
                 // `kernel_kc_cap` is at least 512, so 0 means not computed yet
                 static KC_CAP: ::core::sync::atomic::AtomicUsize =
@@ -2337,7 +2410,17 @@ macro_rules! __inject_mod {
                     kc_cap = $crate::cache::kernel_kc_cap(MR, NR, ::core::mem::size_of::<$ty>());
                     KC_CAP.store(kc_cap, ::core::sync::atomic::Ordering::Relaxed);
                 }
-                $crate::gemm::gemm_scratch_bound_generic::<$ty, MR, NR>(kc_cap, m, n, k)
+                kc_cap
+            }
+
+            /// A bound on [`gemm_scratch`] that is monotone in `m`, `n` and `k`.
+            pub fn gemm_scratch_bound(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
+                $crate::gemm::gemm_scratch_bound_generic::<$ty, { MR_DIV_N * N }, NR>(
+                    kc_cap(),
+                    m,
+                    n,
+                    k,
+                )
             }
 
             /// Team-driven parallel entry with caller-supplied per-domain and per-member storage.
@@ -2415,6 +2498,23 @@ macro_rules! __inject_mod {
                 max_domain_width: usize,
             ) -> $crate::gemm::TeamScratch {
                 $crate::gemm::gemm_team_scratch_generic::<$ty, { MR_DIV_N * N }, NR>(
+                    m,
+                    n,
+                    k,
+                    max_domain_width,
+                )
+            }
+
+            /// A bound on [`gemm_team_scratch`] that is monotone in `m`, `n`, `k` and
+            /// `max_domain_width`.
+            pub fn gemm_team_scratch_bound(
+                m: usize,
+                n: usize,
+                k: usize,
+                max_domain_width: usize,
+            ) -> $crate::gemm::TeamScratch {
+                $crate::gemm::gemm_team_scratch_bound_generic::<$ty, { MR_DIV_N * N }, NR>(
+                    kc_cap(),
                     m,
                     n,
                     k,
@@ -2540,8 +2640,7 @@ macro_rules! __inject_mod_cplx {
                     $crate::gemm::gemm_scratch_generic::<num_complex::Complex<T>, { CPLX_MR_DIV_N * N }, CPLX_NR>(m, n, k)
                 }
 
-                /// A bound on [`gemm_scratch`] that is monotone in `m`, `n` and `k`.
-                pub fn gemm_scratch_bound(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
+                fn kc_cap() -> usize {
                     const MR: usize = CPLX_MR_DIV_N * N;
                     // `kernel_kc_cap` is at least 512, so 0 means not computed yet
                     static KC_CAP: ::core::sync::atomic::AtomicUsize =
@@ -2555,7 +2654,12 @@ macro_rules! __inject_mod_cplx {
                         );
                         KC_CAP.store(kc_cap, ::core::sync::atomic::Ordering::Relaxed);
                     }
-                    $crate::gemm::gemm_scratch_bound_generic::<num_complex::Complex<T>, MR, CPLX_NR>(kc_cap, m, n, k)
+                    kc_cap
+                }
+
+                /// A bound on [`gemm_scratch`] that is monotone in `m`, `n` and `k`.
+                pub fn gemm_scratch_bound(m: usize, n: usize, k: usize) -> $crate::dyn_stack::StackReq {
+                    $crate::gemm::gemm_scratch_bound_generic::<num_complex::Complex<T>, { CPLX_MR_DIV_N * N }, CPLX_NR>(kc_cap(), m, n, k)
                 }
 
                 /// Team-driven parallel entry with caller-supplied per-domain and per-member storage.
@@ -2624,6 +2728,23 @@ macro_rules! __inject_mod_cplx {
                     max_domain_width: usize,
                 ) -> $crate::gemm::TeamScratch {
                     $crate::gemm::gemm_team_scratch_generic::<num_complex::Complex<T>, { CPLX_MR_DIV_N * N }, CPLX_NR>(
+                        m,
+                        n,
+                        k,
+                        max_domain_width,
+                    )
+                }
+
+                /// A bound on [`gemm_team_scratch`] that is monotone in `m`, `n`, `k` and
+                /// `max_domain_width`.
+                pub fn gemm_team_scratch_bound(
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    max_domain_width: usize,
+                ) -> $crate::gemm::TeamScratch {
+                    $crate::gemm::gemm_team_scratch_bound_generic::<num_complex::Complex<T>, { CPLX_MR_DIV_N * N }, CPLX_NR>(
+                        kc_cap(),
                         m,
                         n,
                         k,
@@ -3138,6 +3259,47 @@ macro_rules! gemm_def {
             req
         }
 
+        /// A bound on [`gemm_team_scratch`] that is monotone in `m`, `n`, `k` and
+        /// `max_domain_width`: the largest monotone bound of the kernels compiled for this target.
+        pub fn gemm_team_scratch_bound(
+            m: usize,
+            n: usize,
+            k: usize,
+            max_domain_width: usize,
+        ) -> $crate::gemm::TeamScratch {
+            #[allow(unused_mut)]
+            let mut req = scalar::gemm_team_scratch_bound(m, n, k, max_domain_width);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                req = req.or(fma::gemm_team_scratch_bound(m, n, k, max_domain_width));
+            }
+            #[cfg(all(feature = "x86-v4", any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                req = req.or(avx512f::gemm_team_scratch_bound(m, n, k, max_domain_width));
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                req = req.or(neon::gemm_team_scratch_bound(m, n, k, max_domain_width));
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_vendor = "apple",
+                feature = "apple-sme"
+            ))]
+            {
+                req = req.or(sme::gemm_team_scratch_bound(m, n, k, max_domain_width));
+            }
+            #[cfg(all(target_arch = "aarch64", feature = "experimental-apple-amx"))]
+            {
+                req = req.or(amx::gemm_team_scratch_bound(m, n, k, max_domain_width));
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                req = req.or(simd128::gemm_team_scratch_bound(m, n, k, max_domain_width));
+            }
+            req
+        }
+
         /// An upper bound on the stack `get_gemm_fn()` takes for an `m x n x k` product with
         /// `Parallelism::None` and a caller's stack, whichever kernel it dispatches to and
         /// whatever the strides: the largest bound of the kernels compiled for this target.
@@ -3407,6 +3569,44 @@ macro_rules! gemm_cplx_def {
             req
         }
 
+        /// A bound on [`gemm_team_scratch`] that is monotone in `m`, `n`, `k` and
+        /// `max_domain_width`: the largest monotone bound of the kernels compiled for this target.
+        pub fn gemm_team_scratch_bound(
+            m: usize,
+            n: usize,
+            k: usize,
+            max_domain_width: usize,
+        ) -> $crate::gemm::TeamScratch {
+            #[allow(unused_mut)]
+            let mut req = scalar_cplx::gemm_team_scratch_bound(m, n, k, max_domain_width);
+            #[cfg(target_arch = "aarch64")]
+            {
+                req = req.or(neonfcma::gemm_team_scratch_bound(m, n, k, max_domain_width));
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_vendor = "apple",
+                feature = "apple-sme"
+            ))]
+            {
+                req = req.or(sme::gemm_team_scratch_bound(m, n, k, max_domain_width));
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                req = req.or(fma_cplx::gemm_team_scratch_bound(m, n, k, max_domain_width));
+            }
+            #[cfg(all(feature = "x86-v4", any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                req = req.or(avx512f_cplx::gemm_team_scratch_bound(
+                    m,
+                    n,
+                    k,
+                    max_domain_width,
+                ));
+            }
+            req
+        }
+
         /// An upper bound on the stack `get_gemm_fn()` takes for an `m x n x k` product with
         /// `Parallelism::None` and a caller's stack, whichever kernel it dispatches to and
         /// whatever the strides: the largest bound of the kernels compiled for this target.
@@ -3555,5 +3755,115 @@ mod pack_buffer_tests {
         })
         .join()
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod team_scratch_bound_generic_tests {
+    use super::*;
+    use crate::cache::kernel_kc_cap;
+
+    fn req_holds(big: StackReq, small: StackReq) -> bool {
+        big.align_bytes() != 0
+            && big.size_bytes() >= small.size_bytes()
+            && big.align_bytes() >= small.align_bytes()
+    }
+
+    fn team_holds(big: TeamScratch, small: TeamScratch) -> bool {
+        req_holds(big.per_domain, small.per_domain) && req_holds(big.per_member, small.per_member)
+    }
+
+    fn check_kernel<T, const MR: usize, const NR: usize>() {
+        let kc_cap = kernel_kc_cap(MR, NR, core::mem::size_of::<T>());
+        let dims = [
+            0usize,
+            1,
+            MR.saturating_sub(1),
+            MR,
+            MR + 1,
+            NR.saturating_sub(1),
+            NR,
+            NR + 1,
+            63,
+            64,
+            65,
+            (8 * MR).saturating_sub(1),
+            8 * MR,
+            8 * MR + 1,
+            (128 * NR).saturating_sub(1),
+            128 * NR,
+            128 * NR + 1,
+            400,
+            1000,
+            4000,
+        ];
+        let depths = [
+            0usize,
+            1,
+            2,
+            64,
+            511,
+            512,
+            513,
+            kc_cap.saturating_sub(1),
+            kc_cap,
+            kc_cap + 1,
+            2 * kc_cap - 1,
+            2 * kc_cap,
+            2 * kc_cap + 1,
+        ];
+        for &w in &[0usize, 1, 2, 4, 8] {
+            let cap = gemm_team_scratch_bound_generic::<T, MR, NR>(
+                kc_cap,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                w,
+            );
+            assert!(cap.per_domain.align_bytes() != 0);
+            assert!(cap.per_member.align_bytes() != 0);
+            for &m in &dims {
+                for &n in &dims {
+                    for &k in &depths {
+                        let exact = gemm_team_scratch_generic::<T, MR, NR>(m, n, k, w);
+                        let bound =
+                            gemm_team_scratch_bound_generic::<T, MR, NR>(kc_cap, m, n, k, w);
+                        assert!(
+                            team_holds(bound, exact),
+                            "MR={MR} NR={NR} w={w} ({m},{n},{k}): bound {bound:?} < exact {exact:?}"
+                        );
+                        assert!(
+                            team_holds(cap, bound),
+                            "MR={MR} NR={NR} w={w} ({m},{n},{k}): bound {bound:?} > cap {cap:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generic_bound_covers_all_target_register_blockings() {
+        // Scalar, x86 FMA, x86 AVX-512, aarch64 NEON, Apple SME register blockings.
+        check_kernel::<f64, 2, 4>();
+        check_kernel::<f64, 8, 6>();
+        check_kernel::<f64, 32, 6>();
+        check_kernel::<f64, 8, 4>();
+        check_kernel::<f64, 16, 16>();
+
+        check_kernel::<f32, 2, 4>();
+        check_kernel::<f32, 16, 6>();
+        check_kernel::<f32, 48, 6>();
+        check_kernel::<f32, 16, 64>();
+
+        check_kernel::<c64, 2, 4>();
+        check_kernel::<c64, 4, 6>();
+        check_kernel::<c64, 16, 6>();
+        check_kernel::<c64, 16, 16>();
+
+        check_kernel::<c32, 2, 4>();
+        check_kernel::<c32, 8, 6>();
+        check_kernel::<c32, 24, 6>();
+        check_kernel::<c32, 32, 32>();
     }
 }

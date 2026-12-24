@@ -182,9 +182,11 @@ nothing, a thread's first call and products larger than L2 included.
   `gemm::gemm_mixed_with_stack` (change 7).
 - `gemm::MixedComplexGemmToC64`, `gemm::gemm_mixed_c64`, `gemm::gemm_mixed_c64_scratch`
   and `gemm::gemm_mixed_c64_with_stack` support `c64 x f64 -> c64` with real scales.
-- `gemm::Fork`, `gemm::DomainSlot`, `gemm::TeamScratch`, `gemm::gemm_team` and
-  `gemm::gemm_team_scratch` (change 8; also re-exported from `gemm_common` and generated as
-  `get_gemm_team_fn` / `gemm_team_scratch` in each `gemm_def!` / `gemm_cplx_def!` module).
+- `gemm::Fork`, `gemm::DomainSlot`, `gemm::TeamScratch`, `gemm::gemm_team`,
+  `gemm::gemm_team_scratch` and `gemm::gemm_team_scratch_bound` (change 8; also re-exported from
+  `gemm_common` and generated as `get_gemm_team_fn`, `gemm_team_scratch` and
+  `gemm_team_scratch_bound` in each `gemm_def!` / `gemm_cplx_def!` module, plus
+  `gemm::gemm_team_scratch_bound_generic` in `gemm-common`).
 
 The benchmark harness (`gemm/benches/bench.rs`) is unchanged from upstream.
 
@@ -220,14 +222,17 @@ strides; mixed dispatch does not swap `f32 x f64` into an unsupported `f64 x f32
   scalar gather: NEON 4x4 `u32` on `aarch64` (`f32`, `MR % 4 == 0`), AVX2 8x8 `u32` / SSE2 4x4
   `u32` (`f32`) and AVX2 4x4 `u64` (`f64`, `c32`, `MR % 4 == 0`) on `x86` / `x86_64`. Every
   defined element in the packed buffer is byte-identical to `pack_generic`.
-- **Team-driven parallel GEMM (#31, NUMA workspace v1 spec §5):** `gemm::gemm_team` executes on
-  caller-supplied participants via [`Fork`] and a per-participant domain map `&[DomainSlot]`
-  (D6), using caller-supplied uninitialised `per_domain` and `member_storage(p)` buffers sized by
-  `gemm::gemm_team_scratch::<T>(m, n, k, max_domain_width)`. Columns are split across L3 domains
-  in proportion to domain width; members within a domain pack its RHS panel cooperatively,
-  synchronise via flags inside `per_domain[d]` (D7), and pack their own LHS blocks into
-  `member_storage(p)`. The entry never spawns threads, allocates, zero-fills caller storage, or
-  touches `L2_SLAB` / `PACK_BUF`. Tests: `gemm/tests/team_gemm.rs`.
+- **Team-driven parallel GEMM (#31, #46, NUMA workspace v1 spec §5):** `gemm::gemm_team`
+  executes on caller-supplied participants via [`Fork`] and a per-participant domain map
+  `&[DomainSlot]` (D6), using caller-supplied uninitialised `per_domain` and `member_storage(p)`
+  buffers sized by `gemm::gemm_team_scratch::<T>(m, n, k, max_domain_width)` (or the O(1)
+  monotone, symmetric upper bound `gemm::gemm_team_scratch_bound::<T>(m, n, k, max_domain_width)`
+  when one workspace is sized once for many products up to `(m, n, k)`). Columns are split
+  across L3 domains in proportion to domain width; members within a domain pack its RHS panel
+  cooperatively, synchronise via flags inside `per_domain[d]` (D7), and pack their own LHS
+  blocks into `member_storage(p)`. The entry never spawns threads, allocates, zero-fills caller
+  storage, or touches `L2_SLAB` / `PACK_BUF`. Tests: `gemm/tests/team_gemm.rs`,
+  `gemm/tests/team_scratch_bound.rs`.
 
 ### Which kernel a call takes
 

@@ -541,6 +541,56 @@ pub fn gemm_team_scratch<T: 'static>(
     one(m, n).or(one(n, m))
 }
 
+/// An upper bound on [`gemm_team_scratch::<T>(m, n, k, max_domain_width)`](gemm_team_scratch)
+/// that is monotone in `m`, `n`, `k` and `max_domain_width` and symmetric in `m` and `n`,
+/// computed in O(1) without the blocking.
+///
+/// [`gemm_team_scratch`] is exact for one call but does not grow with the shape: a larger
+/// product may need less (the blocking changes branch above `64 x 64`, the row block `mc`
+/// falls as the depth block `kc` rises, and `kc` splits `k` into chunks of equal size). A
+/// caller that reserves one per-domain and per-member workspace for many products from their
+/// largest dimensions uses this instead: for every `m' <= m`, `n' <= n`, `k' <= k` and
+/// `w' <= max_domain_width`, both `per_domain` and `per_member` of
+/// `gemm_team_scratch_bound::<T>(m, n, k, max_domain_width)` hold those of
+/// `gemm_team_scratch::<T>(m', n', k', w')`.
+///
+/// Both parts are capped by constants of `T` and the host's caches, which is the value at
+/// `(usize::MAX, usize::MAX, usize::MAX, ..)`. Returns [`TeamScratch::EMPTY`] when
+/// `m == 0 || n == 0 || k == 0`.
+///
+/// ```
+/// use gemm::{gemm_team_scratch, gemm_team_scratch_bound};
+/// let exact = gemm_team_scratch::<f64>(48, 40, 300, 4);
+/// let bound = gemm_team_scratch_bound::<f64>(64, 64, 512, 4);
+/// assert!(bound.per_domain.size_bytes() >= exact.per_domain.size_bytes());
+/// assert!(bound.per_member.size_bytes() >= exact.per_member.size_bytes());
+/// ```
+///
+/// # Panics
+///
+/// Panics if `T` is not `f32`, `f64`, `gemm::c32`, or `gemm::c64`.
+pub fn gemm_team_scratch_bound<T: 'static>(
+    m: usize,
+    n: usize,
+    k: usize,
+    max_domain_width: usize,
+) -> TeamScratch {
+    let one = |m, n| {
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            gemm_f64::gemm::f64::gemm_team_scratch_bound(m, n, k, max_domain_width)
+        } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+            gemm_f32::gemm::f32::gemm_team_scratch_bound(m, n, k, max_domain_width)
+        } else if TypeId::of::<T>() == TypeId::of::<c64>() {
+            gemm_c64::gemm::f64::gemm_team_scratch_bound(m, n, k, max_domain_width)
+        } else if TypeId::of::<T>() == TypeId::of::<c32>() {
+            gemm_c32::gemm::f32::gemm_team_scratch_bound(m, n, k, max_domain_width)
+        } else {
+            panic!("gemm_team_scratch_bound supports f32, f64, c32 and c64");
+        }
+    };
+    one(m, n).or(one(n, m))
+}
+
 /// Team-driven parallel GEMM: `dst := alpha×dst + beta×lhs×rhs` (t4a-gemm#31, NUMA workspace v1
 /// spec §5).
 ///
