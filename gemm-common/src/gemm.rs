@@ -537,6 +537,33 @@ pub fn gemm_team_scratch_generic<T, const MR: usize, const NR: usize>(
     }
 }
 
+/// The packed-LHS elements of [`gemm_team_scratch_bound_generic`] for a depth block of at most
+/// `kc`, on an L2 cache of `l2_bytes` and `l2_assoc` ways; monotone in `kc` and `m`. The cache is
+/// an argument so that the tests can reach geometries the host does not have.
+fn team_packed_lhs_bound<const MR: usize, const NR: usize>(
+    l2_bytes: usize,
+    l2_assoc: usize,
+    sizeof: usize,
+    kc: usize,
+    m: usize,
+) -> usize {
+    let l2_assoc = l2_assoc.max(2);
+    let small = kc
+        .saturating_mul(round_up_sat(m.min(64), MR))
+        .min(l2_bytes / sizeof);
+    let mut large = kc.saturating_mul(round_up_sat(m, MR).min(8 * MR));
+    // `kernel_params` computes `(l2_assoc - 1 - rhs_ways).max(1)` LHS ways. Once
+    // `rhs_ways >= l2_assoc` the subtraction wraps in release and the L2 limit on `mc` is gone.
+    let way_bytes = l2_bytes / l2_assoc;
+    let rhs_bytes = NR.saturating_mul(kc).saturating_mul(sizeof);
+    if way_bytes != 0 && rhs_bytes.msrv_div_ceil(way_bytes) < l2_assoc {
+        let l2_cap = ((l2_assoc - 2).max(1) as u128 * l2_bytes as u128
+            / (l2_assoc as u128 * sizeof as u128)) as usize;
+        large = large.min(l2_cap);
+    }
+    small.max(large)
+}
+
 /// An upper bound on
 /// [`gemm_team_scratch_generic::<T, MR, NR>(m, n, k, max_domain_width)`](gemm_team_scratch_generic)
 /// that is monotone in `m`, `n`, `k` and `max_domain_width`, computed in O(1) without the
@@ -551,7 +578,10 @@ pub fn gemm_team_scratch_generic<T, const MR: usize, const NR: usize>(
 /// - packed LHS (`per_member`): at most `min(kc * ceil(min(m, 64) / MR) * MR, L2 / sizeof)` on
 ///   the small-size branch (`m' <= 64 && n' <= 64`), and at most
 ///   `min(kc * min(ceil(m / MR) * MR, 8 * MR), ((l2_assoc - 2).max(1) * L2) / (l2_assoc * sizeof))`
-///   on the `kernel_params` branch (no prepacked LHS in `gemm_team`);
+///   on the `kernel_params` branch (no prepacked LHS in `gemm_team`). The L2 term of the latter is
+///   dropped when the RHS micropanel `NR * kc * sizeof` needs `l2_assoc` ways or more:
+///   `kernel_params` then underflows its count of LHS ways, and only `mc <= 8 * MR` limits the
+///   block;
 /// - packed RHS (`per_domain`): when `L3 == 0`, at most `kc * min(ceil(n / NR) * NR, 128 * NR)`;
 ///   when `L3 > 0`, the larger of `kc * ceil(min(n, 64) / NR) * NR` (small-size branch) and
 ///   `min(kc * ceil(n / NR) * NR, ((l3_assoc - 1) * L3 / l3_assoc) / sizeof)` (`kernel_params`
@@ -573,16 +603,13 @@ pub fn gemm_team_scratch_bound_generic<T, const MR: usize, const NR: usize>(
     let info = *CACHE_INFO;
     let kc = kc_cap.min(k);
 
-    let l2_bytes = info[1].cache_bytes;
-    let l2_assoc = info[1].associativity.max(2);
-    let l2_elems = l2_bytes / sizeof;
-    let lhs_l2_cap = ((l2_assoc - 2).max(1) as u128 * l2_bytes as u128
-        / (l2_assoc as u128 * sizeof as u128)) as usize;
-    let lhs_small = kc.saturating_mul(round_up_sat(m.min(64), MR)).min(l2_elems);
-    let lhs_large = kc
-        .saturating_mul(round_up_sat(m, MR).min(8 * MR))
-        .min(lhs_l2_cap);
-    let packed_lhs = lhs_small.max(lhs_large);
+    let packed_lhs = team_packed_lhs_bound::<MR, NR>(
+        info[1].cache_bytes,
+        info[1].associativity,
+        sizeof,
+        kc,
+        m,
+    );
 
     let l3_bytes = info[2].cache_bytes;
     let rhs = if l3_bytes == 0 {
@@ -3844,26 +3871,104 @@ mod team_scratch_bound_generic_tests {
 
     #[test]
     fn generic_bound_covers_all_target_register_blockings() {
-        // Scalar, x86 FMA, x86 AVX-512, aarch64 NEON, Apple SME register blockings.
+        // Scalar, x86 FMA, x86 AVX-512, aarch64 NEON, wasm simd128, Apple SME and AMX.
         check_kernel::<f64, 2, 4>();
         check_kernel::<f64, 8, 6>();
         check_kernel::<f64, 32, 6>();
         check_kernel::<f64, 8, 4>();
-        check_kernel::<f64, 16, 16>();
+        check_kernel::<f64, 6, 4>();
+        check_kernel::<f64, 16, 16>(); // SME and AMX
 
         check_kernel::<f32, 2, 4>();
         check_kernel::<f32, 16, 6>();
-        check_kernel::<f32, 48, 6>();
-        check_kernel::<f32, 16, 64>();
+        check_kernel::<f32, 64, 6>();
+        check_kernel::<f32, 16, 4>();
+        check_kernel::<f32, 12, 4>();
+        check_kernel::<f32, 16, 64>(); // SME
+        check_kernel::<f32, 16, 32>(); // AMX
 
+        // Complex: scalar, FMA, AVX-512, NEON/FCMA, SME.
         check_kernel::<c64, 2, 4>();
         check_kernel::<c64, 4, 6>();
         check_kernel::<c64, 16, 6>();
-        check_kernel::<c64, 16, 16>();
+        check_kernel::<c64, 3, 4>();
+        check_kernel::<c64, 8, 16>();
 
         check_kernel::<c32, 2, 4>();
         check_kernel::<c32, 8, 6>();
-        check_kernel::<c32, 24, 6>();
-        check_kernel::<c32, 32, 32>();
+        check_kernel::<c32, 32, 6>();
+        check_kernel::<c32, 6, 4>();
+        check_kernel::<c32, 16, 32>();
+    }
+
+    /// The packed-LHS elements `gemm_team` asks for on the given L2 cache: `block_params` and
+    /// `kernel_params` with the wrapping arithmetic of a release build. `None` where the blocking
+    /// itself would divide by zero.
+    fn release_packed_lhs<const MR: usize, const NR: usize>(
+        l2_bytes: usize,
+        l2_assoc: usize,
+        sizeof: usize,
+        kc: usize,
+        m: usize,
+        small_branch: bool,
+    ) -> Option<usize> {
+        let mc = if small_branch {
+            (l2_bytes / sizeof / kc) / MR * MR
+        } else {
+            let rhs_ways = (NR * kc * sizeof).msrv_div_ceil(l2_bytes / l2_assoc);
+            let lhs_ways = l2_assoc.wrapping_sub(1).wrapping_sub(rhs_ways).max(1);
+            let auto_mc = lhs_ways.wrapping_mul(l2_bytes) / (l2_assoc * sizeof * kc) / MR * MR;
+            if auto_mc == 0 {
+                return None;
+            }
+            let m_iter = m.msrv_div_ceil(auto_mc);
+            (m.msrv_div_ceil(m_iter * MR) * MR).min(8 * MR)
+        };
+        Some(kc * MR * m.min(mc).msrv_div_ceil(MR))
+    }
+
+    fn check_l2_geometry<const MR: usize, const NR: usize>(sizeof: usize) {
+        for l2_bytes in [32 * 1024, 64 * 1024, 256 * 1024, 2 * 1024 * 1024] {
+            for l2_assoc in [2, 4, 8, 16] {
+                for m in [1, MR, 63, 64, 65, 8 * MR, 256, 1000] {
+                    let mut prev = 0;
+                    for kc in [1, 64, 256, 511, 512, 1024, 4096] {
+                        let bound =
+                            team_packed_lhs_bound::<MR, NR>(l2_bytes, l2_assoc, sizeof, kc, m);
+                        assert!(bound >= prev, "fell in kc at {l2_bytes} {l2_assoc} {m} {kc}");
+                        prev = bound;
+                        for small in [true, false] {
+                            if small && m > 64 {
+                                continue;
+                            }
+                            if let Some(exact) = release_packed_lhs::<MR, NR>(
+                                l2_bytes, l2_assoc, sizeof, kc, m, small,
+                            ) {
+                                assert!(
+                                    bound >= exact,
+                                    "MR={MR} NR={NR} L2={l2_bytes}/{l2_assoc} kc={kc} m={m} \
+                                     small={small}: {bound} < {exact}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_lhs_bound_covers_underflowing_l2_geometries() {
+        // c64 FMA on a 32 KiB 2-way L2 at kc = 512: the RHS micropanel takes three ways,
+        // the blocking's subtraction wraps and `mc` is `8 * MR = 32` rows.
+        let exact = release_packed_lhs::<4, 6>(32 * 1024, 2, 16, 512, 256, false);
+        assert_eq!(exact, Some(512 * 32));
+        assert!(team_packed_lhs_bound::<4, 6>(32 * 1024, 2, 16, 512, 256) >= 512 * 32);
+
+        check_l2_geometry::<4, 6>(16);
+        check_l2_geometry::<2, 4>(16);
+        check_l2_geometry::<8, 6>(8);
+        check_l2_geometry::<16, 6>(4);
+        check_l2_geometry::<8, 16>(16);
     }
 }
