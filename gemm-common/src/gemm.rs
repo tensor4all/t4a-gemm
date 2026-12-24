@@ -603,13 +603,8 @@ pub fn gemm_team_scratch_bound_generic<T, const MR: usize, const NR: usize>(
     let info = *CACHE_INFO;
     let kc = kc_cap.min(k);
 
-    let packed_lhs = team_packed_lhs_bound::<MR, NR>(
-        info[1].cache_bytes,
-        info[1].associativity,
-        sizeof,
-        kc,
-        m,
-    );
+    let packed_lhs =
+        team_packed_lhs_bound::<MR, NR>(info[1].cache_bytes, info[1].associativity, sizeof, kc, m);
 
     let l3_bytes = info[2].cache_bytes;
     let rhs = if l3_bytes == 0 {
@@ -3935,7 +3930,10 @@ mod team_scratch_bound_generic_tests {
                     for kc in [1, 64, 256, 511, 512, 1024, 4096] {
                         let bound =
                             team_packed_lhs_bound::<MR, NR>(l2_bytes, l2_assoc, sizeof, kc, m);
-                        assert!(bound >= prev, "fell in kc at {l2_bytes} {l2_assoc} {m} {kc}");
+                        assert!(
+                            bound >= prev,
+                            "fell in kc at {l2_bytes} {l2_assoc} {m} {kc}"
+                        );
                         prev = bound;
                         for small in [true, false] {
                             if small && m > 64 {
