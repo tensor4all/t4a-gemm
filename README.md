@@ -183,10 +183,10 @@ nothing, a thread's first call and products larger than L2 included.
 - `gemm::MixedComplexGemmToC64`, `gemm::gemm_mixed_c64`, `gemm::gemm_mixed_c64_scratch`
   and `gemm::gemm_mixed_c64_with_stack` support `c64 x f64 -> c64` with real scales.
 - `gemm::Fork`, `gemm::DomainSlot`, `gemm::TeamScratch`, `gemm::gemm_team`,
-  `gemm::gemm_team_scratch` and `gemm::gemm_team_scratch_bound` (change 8; also re-exported from
-  `gemm_common` and generated as `get_gemm_team_fn`, `gemm_team_scratch` and
-  `gemm_team_scratch_bound` in each `gemm_def!` / `gemm_cplx_def!` module, plus
-  `gemm::gemm_team_scratch_bound_generic` in `gemm-common`).
+  `gemm::gemm_team_scratch` and `gemm::gemm_team_scratch_bound` (change 8). `gemm_common`
+  re-exports the types `DomainSlot`, `Fork` and `TeamScratch`; the generic helper is
+  `gemm_common::gemm::gemm_team_scratch_bound_generic`. Each `gemm_def!` / `gemm_cplx_def!`
+  module generates `get_gemm_team_fn`, `gemm_team_scratch` and `gemm_team_scratch_bound`.
 
 The benchmark harness (`gemm/benches/bench.rs`) is unchanged from upstream.
 
