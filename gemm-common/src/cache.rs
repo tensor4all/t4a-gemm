@@ -656,6 +656,19 @@ fn round_down(a: usize, b: usize) -> usize {
     a / b * b
 }
 
+/// LHS ways left in L2 once the RHS micropanel takes `rhs_l2_assoc` of the
+/// `l2_assoc` ways. `None` when the RHS alone fills the budget: the L2 limit on
+/// `mc` is then dropped (the `8 * mr` clamp still applies), matching the
+/// wrapping release arithmetic that this guard replaces.
+#[inline]
+fn lhs_l2_ways(l2_assoc: usize, rhs_l2_assoc: usize) -> Option<usize> {
+    if rhs_l2_assoc >= l2_assoc {
+        None
+    } else {
+        Some((l2_assoc - 1 - rhs_l2_assoc).max(1))
+    }
+}
+
 /// The blocking depth `kc` for a product of depth `k` with register blocks of `mr x nr` and
 /// elements of `sizeof` bytes. It depends on `k`, the kernel and the caches only, never on `m`
 /// or `n`: the depth is cut into the same chunks whatever the shape of the output, so a row or
@@ -762,15 +775,22 @@ pub fn kernel_params(
     } else {
         let rhs_micropanel_bytes = nr * auto_kc * sizeof;
         let rhs_l2_assoc = rhs_micropanel_bytes.msrv_div_ceil(l2_cache_bytes / l2_assoc);
-        let lhs_l2_assoc = (l2_assoc - 1 - rhs_l2_assoc).max(1);
 
-        let mc_from_lhs_l2_assoc = |lhs_l2_assoc: usize| -> usize {
-            (lhs_l2_assoc * l2_cache_bytes) / (l2_assoc * sizeof * auto_kc)
-        };
+        match lhs_l2_ways(l2_assoc, rhs_l2_assoc) {
+            Some(lhs_l2_assoc) => {
+                let mc_from_lhs_l2_assoc = |lhs_l2_assoc: usize| -> usize {
+                    (lhs_l2_assoc * l2_cache_bytes) / (l2_assoc * sizeof * auto_kc)
+                };
 
-        let auto_mc = round_down(mc_from_lhs_l2_assoc(lhs_l2_assoc), mr);
-        let m_iter = m.msrv_div_ceil(auto_mc);
-        m.msrv_div_ceil(m_iter * mr) * mr
+                let auto_mc = round_down(mc_from_lhs_l2_assoc(lhs_l2_assoc), mr);
+                let m_iter = m.msrv_div_ceil(auto_mc);
+                m.msrv_div_ceil(m_iter * mr) * mr
+            }
+            // The RHS micropanel needs at least the whole L2 way budget. Release
+            // builds wrapped the subtraction to a huge way count and dropped the
+            // L2 limit on `mc`; keep that blocking (only `8 * mr` clamps it).
+            None => m.msrv_div_ceil(mr) * mr,
+        }
     };
     let auto_mc = Ord::min(auto_mc, 8 * mr);
 
@@ -794,5 +814,41 @@ pub fn kernel_params(
         kc: auto_kc,
         mc: auto_mc,
         nc: auto_nc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lhs_l2_ways_drops_cap_at_or_above_l2_assoc() {
+        let l2_bytes = 32 * 1024;
+        let l2_assoc = 8;
+        let way_bytes = l2_bytes / l2_assoc;
+
+        // Normal path: one way is reserved, and at least one way remains for the LHS.
+        assert_eq!(lhs_l2_ways(l2_assoc, 0), Some(7));
+        assert_eq!(lhs_l2_ways(l2_assoc, 6), Some(1));
+        assert_eq!(
+            lhs_l2_ways(l2_assoc, 7).map(|ways| ways * way_bytes),
+            Some(way_bytes)
+        );
+
+        // Equality: the RHS micropanel takes every way, so zero bytes remain and
+        // the L2 cap is dropped instead of underflowing.
+        assert_eq!(lhs_l2_ways(l2_assoc, l2_assoc), None);
+        assert_eq!(
+            lhs_l2_ways(l2_assoc, l2_assoc).map_or(0, |ways| ways * way_bytes),
+            0
+        );
+
+        // Underflowing case: the RHS needs more ways than the cache has. Must not
+        // panic or wrap; the remaining budget is zero and the cap is dropped.
+        assert_eq!(lhs_l2_ways(l2_assoc, l2_assoc + 4), None);
+        assert_eq!(
+            lhs_l2_ways(l2_assoc, l2_assoc + 4).map_or(0, |ways| ways * way_bytes),
+            0
+        );
     }
 }
