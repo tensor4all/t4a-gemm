@@ -60,8 +60,10 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly
-          targets: aarch64-unknown-linux-gnu
+          targets: aarch64-unknown-linux-gnu, aarch64-apple-darwin
       # No arm64 runner is configured for this organisation (macos-14 is refused), so the NEON
       # LHS pack is type-checked here and executed by the byte-identity test on an arm64 host.
       - name: Type-check the aarch64 code, tests included
         run: cargo check --package t4a-gemm-common --lib --tests --target aarch64-unknown-linux-gnu
+      - name: Lint the aarch64/Apple code, tests included
+        run: cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings
