@@ -237,10 +237,10 @@ mod ukr {
                 let init = if conj_dst { init.conj() } else { init };
                 let want = init + want;
                 let got = dst[i + j * MR];
-                let scale = (want.re.abs() + want.im.abs()).max(1.0) as f64;
+                let scale = (want.re.abs() + want.im.abs()).max(1.0);
                 assert!(
-                    ((got.re - want.re).abs() as f64) <= TOL * scale
-                        && ((got.im - want.im).abs() as f64) <= TOL * scale,
+                    (got.re - want.re).abs() <= TOL * scale
+                        && (got.im - want.im).abs() <= TOL * scale,
                     "ukernel m={m} n={n} k={k} conj_dst={conj_dst} conj_lhs={conj_lhs} \
                      conj_rhs={conj_rhs} at i={i} j={j}: got {got:?}, want {want:?}"
                 );

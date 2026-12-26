@@ -418,51 +418,103 @@ pub mod neon {
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// The caller must have the target features required by the `neon` module enabled.
         pub unsafe fn mul(lhs: Pack, rhs: Pack) -> Pack {
-            transmute(vmulq_f32(transmute(lhs), transmute(rhs)))
-        }
-
-        #[inline(always)]
-        pub unsafe fn add(lhs: Pack, rhs: Pack) -> Pack {
-            transmute(vaddq_f32(transmute(lhs), transmute(rhs)))
-        }
-
-        #[inline(always)]
-        pub unsafe fn mul_add(a: Pack, b: Pack, c: Pack) -> Pack {
-            transmute(vfmaq_f32(transmute(c), transmute(a), transmute(b)))
-        }
-
-        #[inline(always)]
-        pub unsafe fn mul_add_lane<const LANE: i32>(a: Pack, b: Pack, c: Pack) -> Pack {
-            transmute(vfmaq_laneq_f32::<LANE>(
-                transmute(c),
-                transmute(a),
-                transmute(b),
+            transmute(vmulq_f32(
+                transmute::<[f32; 4], float32x4_t>(lhs),
+                transmute::<[f32; 4], float32x4_t>(rhs),
             ))
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// The caller must have the target features required by the `neon` module enabled.
+        pub unsafe fn add(lhs: Pack, rhs: Pack) -> Pack {
+            transmute(vaddq_f32(
+                transmute::<[f32; 4], float32x4_t>(lhs),
+                transmute::<[f32; 4], float32x4_t>(rhs),
+            ))
+        }
+
+        #[inline(always)]
+        /// # Safety
+        ///
+        /// The caller must have the target features required by the `neon` module enabled.
+        pub unsafe fn mul_add(a: Pack, b: Pack, c: Pack) -> Pack {
+            transmute(vfmaq_f32(
+                transmute::<[f32; 4], float32x4_t>(c),
+                transmute::<[f32; 4], float32x4_t>(a),
+                transmute::<[f32; 4], float32x4_t>(b),
+            ))
+        }
+
+        #[inline(always)]
+        /// # Safety
+        ///
+        /// The caller must have the target features required by the `neon` module enabled, and
+        /// `LANE` must be a valid lane index.
+        pub unsafe fn mul_add_lane<const LANE: i32>(a: Pack, b: Pack, c: Pack) -> Pack {
+            transmute(vfmaq_laneq_f32::<LANE>(
+                transmute::<[f32; 4], float32x4_t>(c),
+                transmute::<[f32; 4], float32x4_t>(a),
+                transmute::<[f32; 4], float32x4_t>(b),
+            ))
+        }
+
+        #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul(lhs: T, rhs: T) -> T {
             lhs * rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_add(lhs: T, rhs: T) -> T {
             lhs + rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul_add(a: T, b: T, c: T) -> T {
             gemm_common::simd::neon_fmaf(a, b, c)
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// `MR_DIV_N` must be in `1..=4`, `dst` must be valid for writing `MR_DIV_N` packs,
+        /// `ptr` must be valid for reading `MR_DIV_N * N` elements, and the caller must have the
+        /// target features required by the `neon` module enabled.
         pub unsafe fn load<const MR_DIV_N: usize>(dst: *mut Pack, ptr: *const f32) {
             match MR_DIV_N {
-                1 => *(dst as *mut [Pack; 1]) = transmute(vld1q_f32(ptr)),
-                2 => *(dst as *mut [Pack; 2]) = transmute(vld1q_f32_x2(ptr)),
-                3 => *(dst as *mut [Pack; 3]) = transmute(vld1q_f32_x3(ptr)),
-                4 => *(dst as *mut [Pack; 4]) = transmute(vld1q_f32_x4(ptr)),
+                1 => {
+                    *(dst as *mut [Pack; 1]) =
+                        transmute::<float32x4_t, [[f32; 4]; 1]>(vld1q_f32(ptr))
+                }
+                2 => {
+                    *(dst as *mut [Pack; 2]) =
+                        transmute::<float32x4x2_t, [[f32; 4]; 2]>(vld1q_f32_x2(ptr))
+                }
+                3 => {
+                    *(dst as *mut [Pack; 3]) =
+                        transmute::<float32x4x3_t, [[f32; 4]; 3]>(vld1q_f32_x3(ptr))
+                }
+                4 => {
+                    *(dst as *mut [Pack; 4]) =
+                        transmute::<float32x4x4_t, [[f32; 4]; 4]>(vld1q_f32_x4(ptr))
+                }
                 _ => unreachable!(),
             }
         }
@@ -507,16 +559,28 @@ pub mod amx {
         pub const N: usize = 16;
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul(lhs: T, rhs: T) -> T {
             lhs * rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_add(lhs: T, rhs: T) -> T {
             lhs + rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul_add(a: T, b: T, c: T) -> T {
             gemm_common::simd::neon_fmaf(a, b, c)
         }
@@ -739,6 +803,13 @@ pub mod sme {
         /// dispatcher only passes the trailing partial panels and `pack_operands`
         /// zero-fills the padding, so the accumulators of the unused rows/columns are
         /// computed and spilled but never read back.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `dst`, `packed_lhs`, and `packed_rhs` are valid for the
+        /// accesses described above, that the dimensions and strides match the buffers, and that
+        /// the CPU supports Apple SME (this kernel is only selected after feature detection).
+        #[allow(clippy::too_many_arguments)] // fixed MicroKernelFn ABI
         pub unsafe fn ukernel(
             m: usize,
             n: usize,

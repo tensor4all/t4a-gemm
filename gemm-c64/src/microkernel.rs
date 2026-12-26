@@ -545,7 +545,12 @@ pub mod neonfcma {
 
         #[inline(always)]
         unsafe fn add(lhs: Pack, rhs: Pack) -> Pack {
-            [transmute(vaddq_f64(transmute(lhs), transmute(rhs)))]
+            [transmute::<float64x2_t, num_complex::Complex<f64>>(
+                vaddq_f64(
+                    transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(lhs),
+                    transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(rhs),
+                ),
+            )]
         }
 
         #[inline(always)]
@@ -609,14 +614,22 @@ pub mod neonfcma {
         #[inline(always)]
         unsafe fn mul_add_cplx(lhs: Pack, rhs: Pack, acc: Pack, conj_rhs: bool) -> Pack {
             let _ = conj_rhs;
-            let lhs = transmute(lhs);
-            let rhs = transmute(rhs);
-            let acc = transmute(acc);
+            let lhs = transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(lhs);
+            let rhs = transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(rhs);
+            let acc = transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(acc);
 
             if conj_rhs {
-                transmute(vcmlaq_270_f64(vcmlaq_0_f64(acc, rhs, lhs), rhs, lhs))
+                transmute::<float64x2_t, [num_complex::Complex<f64>; 1]>(vcmlaq_270_f64(
+                    vcmlaq_0_f64(acc, rhs, lhs),
+                    rhs,
+                    lhs,
+                ))
             } else {
-                transmute(vcmlaq_90_f64(vcmlaq_0_f64(acc, lhs, rhs), lhs, rhs))
+                transmute::<float64x2_t, [num_complex::Complex<f64>; 1]>(vcmlaq_90_f64(
+                    vcmlaq_0_f64(acc, lhs, rhs),
+                    lhs,
+                    rhs,
+                ))
             }
         }
 
@@ -895,6 +908,13 @@ pub mod sme {
         /// a column-major lhs in place when the row panel is a multiple of `N = 4`,
         /// so only rows `0..ceil(m / N) * N` are guaranteed to exist, and `m <= N`
         /// takes the half-height kernel that loads rows `0..N` only.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `dst`, `packed_lhs`, and `packed_rhs` are valid for the
+        /// accesses described above, that the dimensions and strides match the buffers, and that
+        /// the CPU supports Apple SME (this kernel is only selected after feature detection).
+        #[allow(clippy::too_many_arguments)] // fixed MicroKernelFn ABI
         pub unsafe fn ukernel(
             m: usize,
             n: usize,
