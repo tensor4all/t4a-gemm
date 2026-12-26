@@ -60,6 +60,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly
+          components: clippy
           targets: aarch64-unknown-linux-gnu, aarch64-apple-darwin
       # No arm64 runner is configured for this organisation (macos-14 is refused), so the NEON
       # LHS pack is type-checked here and executed by the byte-identity test on an arm64 host.
