@@ -2,6 +2,8 @@
 macro_rules! horizontal_kernel {
     ($([$target: tt])?, $name: ident, $m: tt, $n: tt $(,)?) => {
         $(#[target_feature(enable = $target)])?
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         pub unsafe fn $name(
             k: usize,
             dst: *mut T,
@@ -103,6 +105,8 @@ macro_rules! horizontal_kernel {
 macro_rules! horizontal_cplx_kernel {
     ($([$target: tt])?, $name: ident, $m: tt, $n: tt $(,)?) => {
         $(#[target_feature(enable = $target)])?
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         pub unsafe fn $name(
             k: usize,
             dst: *mut num_complex::Complex<T>,

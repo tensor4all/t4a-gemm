@@ -9,6 +9,8 @@ enum Layout {
     Row,
 }
 
+type BenchArgs = List![Parallelism, Layout, Layout, Layout, usize, usize, usize];
+
 fn make_data<T: Copy + One>(
     layout: Layout,
     m: usize,
@@ -32,15 +34,7 @@ fn make_data<T: Copy + One>(
 
 fn bench_gemm<T: One + Copy + 'static>(
     bencher: Bencher,
-    list![par, dst, lhs, rhs, m, n, k]: List![
-        Parallelism,
-        Layout,
-        Layout,
-        Layout,
-        usize,
-        usize,
-        usize
-    ],
+    list![par, dst, lhs, rhs, m, n, k]: BenchArgs,
 ) {
     let reg = 64 / core::mem::size_of::<T>();
 
@@ -79,7 +73,7 @@ fn bench_gemm<T: One + Copy + 'static>(
     })
 }
 
-fn args() -> Vec<List![Parallelism, Layout, Layout, Layout, usize, usize, usize]> {
+fn args() -> Vec<BenchArgs> {
     use itertools::Itertools;
     let pow2 = |i| 1usize << i;
     let halfway = |i| 3usize << (i - 1);

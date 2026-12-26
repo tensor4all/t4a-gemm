@@ -12,6 +12,13 @@ pub use aarch64::*;
 use crate::gemm::{c32, c64};
 
 pub trait Simd: Copy + Send + Sync + 'static {
+    /// Runs `f` with the target features required by `Self` enabled.
+    ///
+    /// # Safety
+    ///
+    /// The current CPU must support the target features that `Self` requires (for example, the
+    /// features enabled by its `#[target_feature]` `vectorize` implementation), and `f` must be
+    /// sound to execute with those features enabled.
     unsafe fn vectorize<F: NullaryFnOnce>(f: F) -> F::Output;
 }
 
@@ -504,6 +511,10 @@ mod x86 {
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
 
+    /// # Safety
+    ///
+    /// No additional safety preconditions: this wrapper has no unsafe operations and is kept
+    /// `unsafe` to match the target-feature-gated microkernel call sites.
     #[inline(always)]
     pub unsafe fn v3_fmaf(a: f32, b: f32, c: f32) -> f32 {
         #[cfg(feature = "std")]
@@ -516,6 +527,10 @@ mod x86 {
         }
     }
 
+    /// # Safety
+    ///
+    /// No additional safety preconditions: this wrapper has no unsafe operations and is kept
+    /// `unsafe` to match the target-feature-gated microkernel call sites.
     #[inline(always)]
     pub unsafe fn v3_fma(a: f64, b: f64, c: f64) -> f64 {
         #[cfg(feature = "std")]
@@ -1826,6 +1841,10 @@ pub mod aarch64 {
     use core::mem::MaybeUninit;
     use core::ptr;
 
+    /// # Safety
+    ///
+    /// No additional safety preconditions: this wrapper has no unsafe operations and is kept
+    /// `unsafe` to match the target-feature-gated microkernel call sites.
     #[inline(always)]
     pub unsafe fn neon_fmaf(a: f32, b: f32, c: f32) -> f32 {
         #[cfg(feature = "std")]
@@ -1838,6 +1857,10 @@ pub mod aarch64 {
         }
     }
 
+    /// # Safety
+    ///
+    /// No additional safety preconditions: this wrapper has no unsafe operations and is kept
+    /// `unsafe` to match the target-feature-gated microkernel call sites.
     #[inline(always)]
     pub unsafe fn neon_fma(a: f64, b: f64, c: f64) -> f64 {
         #[cfg(feature = "std")]
@@ -1850,6 +1873,10 @@ pub mod aarch64 {
         }
     }
 
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` and `neon` target features enabled (the CPU must support
+    /// them).
     #[target_feature(enable = "fp16,neon")]
     #[inline]
     pub unsafe fn f16_to_f32_fp16(i: u16) -> f32 {
@@ -1862,6 +1889,10 @@ pub mod aarch64 {
         result
     }
 
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` and `neon` target features enabled (the CPU must support
+    /// them).
     #[target_feature(enable = "fp16,neon")]
     #[inline]
     pub unsafe fn f32_to_f16_fp16(f: f32) -> u16 {
@@ -1874,6 +1905,10 @@ pub mod aarch64 {
         result
     }
 
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` and `neon` target features enabled (the CPU must support
+    /// them).
     #[target_feature(enable = "fp16,neon")]
     #[inline]
     pub unsafe fn f16x4_to_f32x4_fp16(v: &[u16; 4]) -> [f32; 4] {
@@ -1888,6 +1923,10 @@ pub mod aarch64 {
         *(&result as *const float32x4_t).cast()
     }
 
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` and `neon` target features enabled (the CPU must support
+    /// them).
     #[target_feature(enable = "fp16,neon")]
     #[inline]
     pub unsafe fn f32x4_to_f16x4_fp16(v: &[f32; 4]) -> [u16; 4] {
@@ -1902,6 +1941,9 @@ pub mod aarch64 {
         *(&result as *const uint16x4_t).cast()
     }
 
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` target feature enabled (the CPU must support it).
     #[target_feature(enable = "fp16")]
     #[inline]
     pub unsafe fn add_f16_fp16(a: u16, b: u16) -> u16 {
@@ -1915,6 +1957,9 @@ pub mod aarch64 {
         result
     }
 
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` target feature enabled (the CPU must support it).
     #[target_feature(enable = "fp16")]
     #[inline]
     pub unsafe fn fmaq_f16(mut a: u16, b: u16, c: u16) -> u16 {
@@ -1927,6 +1972,9 @@ pub mod aarch64 {
         a
     }
 
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` target feature enabled (the CPU must support it).
     #[target_feature(enable = "fp16")]
     #[inline]
     pub unsafe fn multiply_f16_fp16(a: u16, b: u16) -> u16 {
@@ -1945,6 +1993,10 @@ pub mod aarch64 {
 
     /// Floating point multiplication
     /// [doc](https://developer.arm.com/documentation/dui0801/g/A64-SIMD-Vector-Instructions/FMUL--vector-)
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` and `neon` target features enabled (the CPU must support
+    /// them).
     #[inline]
     pub unsafe fn vmulq_f16(a: float16x8_t, b: float16x8_t) -> float16x8_t {
         let result: float16x8_t;
@@ -1959,6 +2011,10 @@ pub mod aarch64 {
 
     /// Floating point addition
     /// [doc](https://developer.arm.com/documentation/dui0801/g/A64-SIMD-Vector-Instructions/FADD--vector-)
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` and `neon` target features enabled (the CPU must support
+    /// them).
     #[inline]
     pub unsafe fn vaddq_f16(a: float16x8_t, b: float16x8_t) -> float16x8_t {
         let result: float16x8_t;
@@ -1972,6 +2028,10 @@ pub mod aarch64 {
     }
 
     /// Fused multiply add [doc](https://developer.arm.com/documentation/dui0801/g/A64-SIMD-Vector-Instructions/FMLA--vector-)
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` and `neon` target features enabled (the CPU must support
+    /// them).
     #[inline]
     pub unsafe fn vfmaq_f16(mut a: float16x8_t, b: float16x8_t, c: float16x8_t) -> float16x8_t {
         asm!(
@@ -1983,6 +2043,10 @@ pub mod aarch64 {
         a
     }
 
+    /// # Safety
+    ///
+    /// The caller must have the `fp16` and `neon` target features enabled (the CPU must support
+    /// them), and `LANE` must be in `0..8`.
     #[inline]
     pub unsafe fn vfmaq_laneq_f16<const LANE: i32>(
         mut a: float16x8_t,
@@ -2124,7 +2188,13 @@ pub mod aarch64 {
 
         #[inline(always)]
         fn simd_mult_add(self, lhs: Self::AccN, rhs: Self::AccN, acc: Self::AccN) -> Self::AccN {
-            unsafe { transmute(vfmaq_f32(transmute(acc), transmute(lhs), transmute(rhs))) }
+            unsafe {
+                transmute(vfmaq_f32(
+                    transmute::<[f32; 4], float32x4_t>(acc),
+                    transmute::<[f32; 4], float32x4_t>(lhs),
+                    transmute::<[f32; 4], float32x4_t>(rhs),
+                ))
+            }
         }
 
         #[inline(always)]
@@ -2170,12 +2240,22 @@ pub mod aarch64 {
 
         #[inline(always)]
         fn simd_mul(self, lhs: Self::AccN, rhs: Self::AccN) -> Self::AccN {
-            unsafe { transmute(vmulq_f32(transmute(lhs), transmute(rhs))) }
+            unsafe {
+                transmute(vmulq_f32(
+                    transmute::<[f32; 4], float32x4_t>(lhs),
+                    transmute::<[f32; 4], float32x4_t>(rhs),
+                ))
+            }
         }
 
         #[inline(always)]
         fn simd_add(self, lhs: Self::AccN, rhs: Self::AccN) -> Self::AccN {
-            unsafe { transmute(vaddq_f32(transmute(lhs), transmute(rhs))) }
+            unsafe {
+                transmute(vaddq_f32(
+                    transmute::<[f32; 4], float32x4_t>(lhs),
+                    transmute::<[f32; 4], float32x4_t>(rhs),
+                ))
+            }
         }
     }
 
@@ -2229,7 +2309,13 @@ pub mod aarch64 {
 
         #[inline(always)]
         fn simd_mult_add(self, lhs: Self::AccN, rhs: Self::AccN, acc: Self::AccN) -> Self::AccN {
-            unsafe { transmute(vfmaq_f16(transmute(acc), transmute(lhs), transmute(rhs))) }
+            unsafe {
+                transmute(vfmaq_f16(
+                    transmute::<[f16; 8], float16x8_t>(acc),
+                    transmute::<[f16; 8], float16x8_t>(lhs),
+                    transmute::<[f16; 8], float16x8_t>(rhs),
+                ))
+            }
         }
 
         #[inline(always)]
@@ -2275,12 +2361,22 @@ pub mod aarch64 {
 
         #[inline(always)]
         fn simd_mul(self, lhs: Self::AccN, rhs: Self::AccN) -> Self::AccN {
-            unsafe { transmute(vmulq_f16(transmute(lhs), transmute(rhs))) }
+            unsafe {
+                transmute(vmulq_f16(
+                    transmute::<[f16; 8], float16x8_t>(lhs),
+                    transmute::<[f16; 8], float16x8_t>(rhs),
+                ))
+            }
         }
 
         #[inline(always)]
         fn simd_add(self, lhs: Self::AccN, rhs: Self::AccN) -> Self::AccN {
-            unsafe { transmute(vaddq_f16(transmute(lhs), transmute(rhs))) }
+            unsafe {
+                transmute(vaddq_f16(
+                    transmute::<[f16; 8], float16x8_t>(lhs),
+                    transmute::<[f16; 8], float16x8_t>(rhs),
+                ))
+            }
         }
     }
 
@@ -2334,7 +2430,13 @@ pub mod aarch64 {
 
         #[inline(always)]
         fn simd_mult_add(self, lhs: Self::AccN, rhs: Self::AccN, acc: Self::AccN) -> Self::AccN {
-            unsafe { transmute(vfmaq_f32(transmute(acc), transmute(lhs), transmute(rhs))) }
+            unsafe {
+                transmute(vfmaq_f32(
+                    transmute::<[f32; 4], float32x4_t>(acc),
+                    transmute::<[f32; 4], float32x4_t>(lhs),
+                    transmute::<[f32; 4], float32x4_t>(rhs),
+                ))
+            }
         }
 
         #[inline(always)]
@@ -2385,12 +2487,22 @@ pub mod aarch64 {
 
         #[inline(always)]
         fn simd_mul(self, lhs: Self::AccN, rhs: Self::AccN) -> Self::AccN {
-            unsafe { transmute(vmulq_f32(transmute(lhs), transmute(rhs))) }
+            unsafe {
+                transmute(vmulq_f32(
+                    transmute::<[f32; 4], float32x4_t>(lhs),
+                    transmute::<[f32; 4], float32x4_t>(rhs),
+                ))
+            }
         }
 
         #[inline(always)]
         fn simd_add(self, lhs: Self::AccN, rhs: Self::AccN) -> Self::AccN {
-            unsafe { transmute(vaddq_f32(transmute(lhs), transmute(rhs))) }
+            unsafe {
+                transmute(vaddq_f32(
+                    transmute::<[f32; 4], float32x4_t>(lhs),
+                    transmute::<[f32; 4], float32x4_t>(rhs),
+                ))
+            }
         }
     }
 }
@@ -2398,6 +2510,16 @@ pub mod aarch64 {
 pub trait Boilerplate: Copy + Send + Sync + core::fmt::Debug + 'static + PartialEq {}
 impl<T: Copy + Send + Sync + core::fmt::Debug + PartialEq + 'static> Boilerplate for T {}
 
+/// # Safety
+///
+/// Implementors must ensure that the associated `LhsN`/`RhsN`/`DstN`/`AccN` types match the
+/// register layout expected by the `simd_*` operations (several implementations transmute
+/// between them and architecture vector types), that every method is sound for the target
+/// features required by `Self`, and that `Self` is only constructed once those features have
+/// been detected (see `try_new`).
+// `from_lhs`/`from_rhs`/`from_dst` convert an operand element to the accumulator through the
+// selected SIMD backend (`self`), not constructors; the naming lint does not apply.
+#[allow(clippy::wrong_self_convention)]
 pub unsafe trait MixedSimd<Lhs, Rhs, Dst, Acc>: Simd {
     const SIMD_WIDTH: usize;
 

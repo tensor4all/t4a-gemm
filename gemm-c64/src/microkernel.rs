@@ -96,38 +96,46 @@ pub mod fma {
 
         #[inline(always)]
         unsafe fn add(lhs: Pack, rhs: Pack) -> Pack {
-            transmute(_mm256_add_pd(transmute(lhs), transmute(rhs)))
+            transmute(_mm256_add_pd(
+                transmute::<[f64; 4], __m256d>(lhs),
+                transmute::<[f64; 4], __m256d>(rhs),
+            ))
         }
 
         #[inline(always)]
         unsafe fn conj(a: Pack) -> Pack {
             const MASK: __m256d = unsafe { transmute([0.0_f64, -0.0_f64, 0.0_f64, -0.0_f64]) };
-            transmute(_mm256_xor_pd(MASK, transmute(a)))
+            transmute(_mm256_xor_pd(MASK, transmute::<[f64; 4], __m256d>(a)))
         }
 
         #[inline(always)]
         unsafe fn neg_conj(a: Pack) -> Pack {
             const MASK: __m256d = unsafe { transmute([-0.0_f64, 0.0_f64, -0.0_f64, 0.0_f64]) };
-            transmute(_mm256_xor_pd(MASK, transmute(a)))
+            transmute(_mm256_xor_pd(MASK, transmute::<[f64; 4], __m256d>(a)))
         }
 
         #[inline(always)]
         unsafe fn neg(a: Pack) -> Pack {
             const MASK: __m256d = unsafe { transmute([-0.0_f64, -0.0_f64, -0.0_f64, -0.0_f64]) };
-            transmute(_mm256_xor_pd(MASK, transmute(a)))
+            transmute(_mm256_xor_pd(MASK, transmute::<[f64; 4], __m256d>(a)))
         }
 
         #[inline(always)]
         unsafe fn swap_re_im(a: Pack) -> Pack {
-            transmute(_mm256_permute_pd::<0b0101>(transmute(a)))
+            transmute(_mm256_permute_pd::<0b0101>(transmute::<[f64; 4], __m256d>(
+                a,
+            )))
         }
 
         #[inline(always)]
         unsafe fn mul_cplx(a_re_im: Pack, a_im_re: Pack, b_re: Pack, b_im: Pack) -> Pack {
             transmute(_mm256_fmaddsub_pd(
-                transmute(a_re_im),
-                transmute(b_re),
-                _mm256_mul_pd(transmute(a_im_re), transmute(b_im)),
+                transmute::<[f64; 4], __m256d>(a_re_im),
+                transmute::<[f64; 4], __m256d>(b_re),
+                _mm256_mul_pd(
+                    transmute::<[f64; 4], __m256d>(a_im_re),
+                    transmute::<[f64; 4], __m256d>(b_im),
+                ),
             ))
         }
 
@@ -139,16 +147,16 @@ pub mod fma {
             neg_conj_rhs: bool,
         ) -> Pack {
             if neg_conj_rhs {
-                transmute(_mm256_fmaddsub_pd(
-                    transmute(a_re_im),
-                    transmute(b_re),
-                    transmute(c_re_im),
+                transmute::<__m256d, [f64; 4]>(_mm256_fmaddsub_pd(
+                    transmute::<[f64; 4], __m256d>(a_re_im),
+                    transmute::<[f64; 4], __m256d>(b_re),
+                    transmute::<[f64; 4], __m256d>(c_re_im),
                 ))
             } else {
-                transmute(_mm256_fmsubadd_pd(
-                    transmute(a_re_im),
-                    transmute(b_re),
-                    transmute(c_re_im),
+                transmute::<__m256d, [f64; 4]>(_mm256_fmsubadd_pd(
+                    transmute::<[f64; 4], __m256d>(a_re_im),
+                    transmute::<[f64; 4], __m256d>(b_re),
+                    transmute::<[f64; 4], __m256d>(c_re_im),
                 ))
             }
         }
@@ -161,16 +169,16 @@ pub mod fma {
             neg_conj_rhs: bool,
         ) -> Pack {
             if neg_conj_rhs {
-                transmute(_mm256_fmaddsub_pd(
-                    transmute(a_im_re),
-                    transmute(b_im),
-                    transmute(c_re_im),
+                transmute::<__m256d, [f64; 4]>(_mm256_fmaddsub_pd(
+                    transmute::<[f64; 4], __m256d>(a_im_re),
+                    transmute::<[f64; 4], __m256d>(b_im),
+                    transmute::<[f64; 4], __m256d>(c_re_im),
                 ))
             } else {
-                transmute(_mm256_fmsubadd_pd(
-                    transmute(a_im_re),
-                    transmute(b_im),
-                    transmute(c_re_im),
+                transmute::<__m256d, [f64; 4]>(_mm256_fmsubadd_pd(
+                    transmute::<[f64; 4], __m256d>(a_im_re),
+                    transmute::<[f64; 4], __m256d>(b_im),
+                    transmute::<[f64; 4], __m256d>(c_re_im),
                 ))
             }
         }
@@ -196,8 +204,8 @@ pub mod fma {
 
         #[inline(always)]
         unsafe fn mul_add(a: Pack, b: Pack, c: Pack) -> Pack {
-            let ab = transmute(a);
-            let xy = transmute(b);
+            let ab = transmute::<[f64; 4], __m256d>(a);
+            let xy = transmute::<[f64; 4], __m256d>(b);
 
             let yx = _mm256_permute_pd::<0b0101>(xy);
             let aa = _mm256_unpacklo_pd(ab, ab);
@@ -206,14 +214,14 @@ pub mod fma {
             transmute(_mm256_fmaddsub_pd(
                 aa,
                 xy,
-                _mm256_fmaddsub_pd(bb, yx, transmute(c)),
+                _mm256_fmaddsub_pd(bb, yx, transmute::<[f64; 4], __m256d>(c)),
             ))
         }
 
         #[inline(always)]
         unsafe fn conj_mul_add(a: Pack, b: Pack, c: Pack) -> Pack {
-            let ab = transmute(a);
-            let xy = transmute(b);
+            let ab = transmute::<[f64; 4], __m256d>(a);
+            let xy = transmute::<[f64; 4], __m256d>(b);
 
             let yx = _mm256_permute_pd::<0b0101>(xy);
             let aa = _mm256_unpacklo_pd(ab, ab);
@@ -222,7 +230,7 @@ pub mod fma {
             transmute(_mm256_fmsubadd_pd(
                 aa,
                 xy,
-                _mm256_fmsubadd_pd(bb, yx, transmute(c)),
+                _mm256_fmsubadd_pd(bb, yx, transmute::<[f64; 4], __m256d>(c)),
             ))
         }
 
@@ -236,7 +244,7 @@ pub mod fma {
         unsafe fn partial_load(ptr: *const num_complex::Complex<T>, len: usize) -> Pack {
             transmute(_mm256_maskload_pd(
                 ptr as *mut T,
-                transmute(*(U64_MASKS.as_ptr().add(len))),
+                transmute::<gemm_common::pulp::u64x4, __m256i>(*(U64_MASKS.as_ptr().add(len))),
             ))
         }
 
@@ -537,7 +545,12 @@ pub mod neonfcma {
 
         #[inline(always)]
         unsafe fn add(lhs: Pack, rhs: Pack) -> Pack {
-            [transmute(vaddq_f64(transmute(lhs), transmute(rhs)))]
+            [transmute::<float64x2_t, num_complex::Complex<f64>>(
+                vaddq_f64(
+                    transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(lhs),
+                    transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(rhs),
+                ),
+            )]
         }
 
         #[inline(always)]
@@ -601,14 +614,22 @@ pub mod neonfcma {
         #[inline(always)]
         unsafe fn mul_add_cplx(lhs: Pack, rhs: Pack, acc: Pack, conj_rhs: bool) -> Pack {
             let _ = conj_rhs;
-            let lhs = transmute(lhs);
-            let rhs = transmute(rhs);
-            let acc = transmute(acc);
+            let lhs = transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(lhs);
+            let rhs = transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(rhs);
+            let acc = transmute::<[num_complex::Complex<f64>; 1], float64x2_t>(acc);
 
             if conj_rhs {
-                transmute(vcmlaq_270_f64(vcmlaq_0_f64(acc, rhs, lhs), rhs, lhs))
+                transmute::<float64x2_t, [num_complex::Complex<f64>; 1]>(vcmlaq_270_f64(
+                    vcmlaq_0_f64(acc, rhs, lhs),
+                    rhs,
+                    lhs,
+                ))
             } else {
-                transmute(vcmlaq_90_f64(vcmlaq_0_f64(acc, lhs, rhs), lhs, rhs))
+                transmute::<float64x2_t, [num_complex::Complex<f64>; 1]>(vcmlaq_90_f64(
+                    vcmlaq_0_f64(acc, lhs, rhs),
+                    lhs,
+                    rhs,
+                ))
             }
         }
 
@@ -887,6 +908,13 @@ pub mod sme {
         /// a column-major lhs in place when the row panel is a multiple of `N = 4`,
         /// so only rows `0..ceil(m / N) * N` are guaranteed to exist, and `m <= N`
         /// takes the half-height kernel that loads rows `0..N` only.
+        ///
+        /// # Safety
+        ///
+        /// The caller must ensure that `dst`, `packed_lhs`, and `packed_rhs` are valid for the
+        /// accesses described above, that the dimensions and strides match the buffers, and that
+        /// the CPU supports Apple SME (this kernel is only selected after feature detection).
+        #[allow(clippy::too_many_arguments)] // fixed MicroKernelFn ABI
         pub unsafe fn ukernel(
             m: usize,
             n: usize,

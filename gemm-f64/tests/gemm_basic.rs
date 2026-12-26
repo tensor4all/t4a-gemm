@@ -6,6 +6,8 @@
 
 use gemm_common::Parallelism;
 
+// Test reference kernel: shape, operand slices, destination strides and alpha/beta.
+#[allow(clippy::too_many_arguments)]
 fn reference(
     m: usize,
     n: usize,

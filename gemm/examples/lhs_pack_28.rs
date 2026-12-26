@@ -20,6 +20,8 @@ fn median_us(runs: usize, mut f: impl FnMut()) -> (f64, f64) {
     (t[runs / 2], t[runs / 10])
 }
 
+// Benchmark helper: shape, layout strides, element generator and timing parameters.
+#[allow(clippy::too_many_arguments)]
 fn run<T: Copy + 'static>(
     name: &str,
     runs: usize,

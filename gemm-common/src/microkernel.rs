@@ -172,6 +172,8 @@ macro_rules! microkernel_amx {
     ($ty: tt, $([$target: tt])?, $unroll: tt, $name: ident, $mr_div_n: tt, $nr: tt , $nr_div_n: tt, $n: tt) => {
         $(#[target_feature(enable = $target)])?
         // 0, 1, or 2 for generic alpha
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         pub unsafe fn $name(
             m: usize,
             n: usize,
@@ -403,6 +405,8 @@ macro_rules! microkernel {
     ($([$target: tt])?, $unroll: tt, $name: ident, $mr_div_n: tt, $nr: tt $(, $nr_div_n: tt, $n: tt)?) => {
         $(#[target_feature(enable = $target)])?
         // 0, 1, or 2 for generic alpha
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         pub unsafe fn $name(
             m: usize,
             n: usize,
@@ -717,6 +721,8 @@ macro_rules! microkernel_cplx_2step {
     ($([$target: tt])?, $unroll: tt, $name: ident, $mr_div_n: tt, $nr: tt) => {
         $(#[target_feature(enable = $target)])?
         // 0, 1, or 2 for generic alpha
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         pub unsafe fn $name(
             m: usize,
             n: usize,
@@ -1115,7 +1121,7 @@ macro_rules! microkernel_cplx_2step {
                                 let dst_ij = dst_j.offset(dst_rs * i as isize);
                                 let src_ij = src_j.add(i);
 
-                                *dst_ij = *dst_ij + beta * *src_ij;
+                                *dst_ij += beta * *src_ij;
                             }
                         }
                     } else {
@@ -1142,6 +1148,8 @@ macro_rules! microkernel_cplx {
     ($([$target: tt])?, $unroll: tt, $name: ident, $mr_div_n: tt, $nr: tt) => {
         $(#[target_feature(enable = $target)])?
         // 0, 1, or 2 for generic alpha
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         pub unsafe fn $name(
             m: usize,
             n: usize,
@@ -1509,7 +1517,7 @@ macro_rules! microkernel_cplx {
                                 let dst_ij = dst_j.offset(dst_rs * i as isize);
                                 let src_ij = src_j.add(i);
 
-                                *dst_ij = *dst_ij + beta * *src_ij;
+                                *dst_ij += beta * *src_ij;
                             }
                         }
                     } else {
@@ -1536,6 +1544,8 @@ macro_rules! microkernel_cplx_packed {
     ($([$target: tt])?, $unroll: tt, $name: ident, $mr_div_n: tt, $nr: tt) => {
         $(#[target_feature(enable = $target)])?
         // 0, 1, or 2 for generic alpha
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         pub unsafe fn $name(
             m: usize,
             n: usize,
@@ -1872,7 +1882,7 @@ macro_rules! microkernel_cplx_packed {
                                 let dst_ij = dst_j.offset(dst_rs * i as isize);
                                 let src_ij = src_j.add(i);
 
-                                *dst_ij = *dst_ij + beta * *src_ij;
+                                *dst_ij += beta * *src_ij;
                             }
                         }
                     } else {

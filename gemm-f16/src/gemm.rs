@@ -97,7 +97,7 @@ unsafe fn pack_generic_inner_loop<
             }
         }
 
-        if src_width % N == 0 {
+        if src_width.is_multiple_of(N) {
             for _ in 0..k {
                 for j in 0..src_width / N {
                     let j = j * N;
@@ -124,6 +124,9 @@ unsafe fn pack_generic_inner_loop<
     }
 }
 
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn pack_generic<const N: usize, const DST_WIDTH: usize, S: MixedSimd<T, T, T, f32>>(
     simd: S,
@@ -150,6 +153,14 @@ unsafe fn pack_generic<const N: usize, const DST_WIDTH: usize, S: MixedSimd<T, T
     }
 }
 
+/// # Safety
+///
+/// `src` must be readable as an `m x k` matrix with element strides `src_cs` (depth) and
+/// `src_rs` (rows), `dst` must be writable for `ceil(m / MR)` panels of `dst_stride` `f32`
+/// elements each with `dst_stride >= MR * k`, and `src` and `dst` must not overlap.
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub unsafe fn pack_lhs<const N: usize, const MR: usize, S: MixedSimd<T, T, T, f32>>(
     simd: S,
@@ -204,6 +215,14 @@ pub unsafe fn pack_lhs<const N: usize, const MR: usize, S: MixedSimd<T, T, T, f3
     });
 }
 
+/// # Safety
+///
+/// `src` must be readable as an `n x k` matrix with element strides `src_cs` (columns) and
+/// `src_rs` (depth), `dst` must be writable for `ceil(n / NR)` panels of `dst_stride` `f32`
+/// elements each with `dst_stride >= NR * k`, and `src` and `dst` must not overlap.
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub unsafe fn pack_rhs<const N: usize, const NR: usize, S: MixedSimd<T, T, T, f32>>(
     simd: S,
@@ -259,6 +278,13 @@ pub unsafe fn pack_rhs<const N: usize, const NR: usize, S: MixedSimd<T, T, T, f3
     });
 }
 
+/// # Safety
+///
+/// The pointers and strides describe valid `m x n`, `m x k` and `k x n` matrices, and `dst` is
+/// not aliased by `lhs` or `rhs`.
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub unsafe fn gemm_basic_generic<
     const N: usize,
@@ -397,7 +423,7 @@ pub unsafe fn gemm_basic_generic<
     let lhs = Ptr(lhs as *mut T);
     let rhs = Ptr(rhs as *mut T);
 
-    let do_prepack_lhs = m <= 2 * mc && ((m % N != 0) || lhs_rs != 1);
+    let do_prepack_lhs = m <= 2 * mc && ((!m.is_multiple_of(N)) || lhs_rs != 1);
 
     let rhs_req = StackReq::new_aligned::<f32>(packed_rhs_stride * (nc / NR), simd_align);
     let lhs_req = StackReq::new_aligned::<f32>(
@@ -547,7 +573,7 @@ pub unsafe fn gemm_basic_generic<
                 );
             }
 
-            let n_col_mini_chunks = (n_chunk + (NR - 1)) / NR;
+            let n_col_mini_chunks = n_chunk.div_ceil(NR);
 
             let mut n_jobs = 0;
             let mut row_outer = 0;
@@ -556,7 +582,7 @@ pub unsafe fn gemm_basic_generic<
                 if m_chunk > N && !do_prepack_lhs {
                     m_chunk = m_chunk / N * N;
                 }
-                let n_row_mini_chunks = (m_chunk + (MR - 1)) / MR;
+                let n_row_mini_chunks = m_chunk.div_ceil(MR);
                 n_jobs += n_col_mini_chunks * n_row_mini_chunks;
                 row_outer += m_chunk;
             }
@@ -584,7 +610,7 @@ pub unsafe fn gemm_basic_generic<
                     if m_chunk > N && !do_prepack_lhs {
                         m_chunk = m_chunk / N * N;
                     }
-                    let n_row_mini_chunks = (m_chunk + (MR - 1)) / MR;
+                    let n_row_mini_chunks = m_chunk.div_ceil(MR);
 
                     let n_mini_jobs = n_col_mini_chunks * n_row_mini_chunks;
 
@@ -637,8 +663,7 @@ pub unsafe fn gemm_basic_generic<
                                     + (col_outer + col_inner) as isize * dst_cs,
                             );
 
-                            let func =
-                                dispatcher[(m_chunk_inner + (N - 1)) / N - 1][n_chunk_inner - 1];
+                            let func = dispatcher[m_chunk_inner.div_ceil(N) - 1][n_chunk_inner - 1];
 
                             let mut tmp = [[0.0f32; MR]; NR];
 
@@ -671,36 +696,42 @@ pub unsafe fn gemm_basic_generic<
 
                             match alpha_status {
                                 0 => {
-                                    for j in 0..n_chunk_inner {
-                                        for i in 0..m_chunk_inner {
+                                    for (j, tmp_row) in tmp.iter().enumerate().take(n_chunk_inner) {
+                                        for (i, &value) in
+                                            tmp_row.iter().enumerate().take(m_chunk_inner)
+                                        {
                                             let dst = dst
                                                 .wrapping_offset(j as isize * dst_cs)
                                                 .wrapping_offset(i as isize * dst_rs)
                                                 .0;
-                                            *dst = simd.into_dst(tmp[j][i]);
+                                            *dst = simd.into_dst(value);
                                         }
                                     }
                                 }
                                 1 => {
-                                    for j in 0..n_chunk_inner {
-                                        for i in 0..m_chunk_inner {
+                                    for (j, tmp_row) in tmp.iter().enumerate().take(n_chunk_inner) {
+                                        for (i, &value) in
+                                            tmp_row.iter().enumerate().take(m_chunk_inner)
+                                        {
                                             let dst = dst
                                                 .wrapping_offset(j as isize * dst_cs)
                                                 .wrapping_offset(i as isize * dst_rs)
                                                 .0;
-                                            *dst = simd.into_dst(simd.from_dst(*dst) + tmp[j][i]);
+                                            *dst = simd.into_dst(simd.from_dst(*dst) + value);
                                         }
                                     }
                                 }
                                 _ => {
-                                    for j in 0..n_chunk_inner {
-                                        for i in 0..m_chunk_inner {
+                                    for (j, tmp_row) in tmp.iter().enumerate().take(n_chunk_inner) {
+                                        for (i, &value) in
+                                            tmp_row.iter().enumerate().take(m_chunk_inner)
+                                        {
                                             let dst = dst
                                                 .wrapping_offset(j as isize * dst_cs)
                                                 .wrapping_offset(i as isize * dst_rs)
                                                 .0;
-                                            *dst = simd
-                                                .into_dst(alpha * simd.from_dst(*dst) + tmp[j][i]);
+                                            *dst =
+                                                simd.into_dst(alpha * simd.from_dst(*dst) + value);
                                         }
                                     }
                                 }
@@ -858,6 +889,8 @@ pub mod f16 {
         use gemm_f32::microkernel::scalar::f32::*;
         const N: usize = 1;
 
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         #[inline(never)]
         pub unsafe fn gemm_basic(
             m: usize,
@@ -910,6 +943,8 @@ pub mod f16 {
         use gemm_f32::microkernel::neon::f32::*;
         const N: usize = 4;
 
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         #[inline(never)]
         pub unsafe fn gemm_basic(
             m: usize,
@@ -961,6 +996,8 @@ pub mod f16 {
         use gemm_common::simd::{MixedSimd, NeonFp16};
         type T = half::f16;
 
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         #[inline(never)]
         pub unsafe fn gemm_basic(
             m: usize,
@@ -1021,6 +1058,8 @@ pub mod f16 {
         use gemm_common::simd::{MixedSimd, NeonFp16};
         type T = half::f16;
 
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         #[inline(never)]
         pub unsafe fn gemm_basic(
             m: usize,
@@ -1081,6 +1120,8 @@ pub mod f16 {
         use gemm_f32::microkernel::fma::f32::*;
         const N: usize = 8;
 
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         #[inline(never)]
         pub unsafe fn gemm_basic(
             m: usize,
@@ -1133,6 +1174,8 @@ pub mod f16 {
         use gemm_f32::microkernel::avx512f::f32::*;
         const N: usize = 16;
 
+        // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+        #[allow(clippy::too_many_arguments)]
         #[inline(never)]
         pub unsafe fn gemm_basic(
             m: usize,

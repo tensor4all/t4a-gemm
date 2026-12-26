@@ -771,6 +771,13 @@ fn domain_col_range(
     ((tile_start * nr).min(n), (tile_end * nr).min(n))
 }
 
+/// # Safety
+///
+/// The pointers and strides describe valid `m x n`, `m x k` and `k x n` matrices, and `dst` is
+/// not aliased by `lhs` or `rhs`.
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub unsafe fn gemm_basic_generic<
     S: MixedSimd<T, T, T, T>,
@@ -1162,7 +1169,7 @@ pub unsafe fn gemm_blocked_generic_with_stack<
     let do_pack_rhs = pack_rhs_required
         || (rhs_rs.unsigned_abs() != 1 && m > 2 * MR)
         || (rhs_rs.unsigned_abs() == 1 && m > get_rhs_packing_threshold() * MR);
-    let do_prepack_lhs = m <= 2 * mc && ((m % N != 0) || lhs_rs != 1);
+    let do_prepack_lhs = m <= 2 * mc && ((!m.is_multiple_of(N)) || lhs_rs != 1);
 
     let pack_req = if do_pack_rhs || do_prepack_lhs {
         let rhs_req = StackReq::new_aligned::<T>(
@@ -1425,7 +1432,7 @@ pub unsafe fn gemm_blocked_generic_with_stack<
                 );
             }
 
-            let n_col_mini_chunks = (n_chunk + (NR - 1)) / NR;
+            let n_col_mini_chunks = n_chunk.div_ceil(NR);
 
             let mut n_jobs = 0;
             let mut row_outer = 0;
@@ -1434,7 +1441,7 @@ pub unsafe fn gemm_blocked_generic_with_stack<
                 if m_chunk > N && !do_prepack_lhs {
                     m_chunk = m_chunk / N * N;
                 }
-                let n_row_mini_chunks = (m_chunk + (MR - 1)) / MR;
+                let n_row_mini_chunks = m_chunk.div_ceil(MR);
                 n_jobs += n_col_mini_chunks * n_row_mini_chunks;
                 row_outer += m_chunk;
             }
@@ -1472,7 +1479,7 @@ pub unsafe fn gemm_blocked_generic_with_stack<
                     if m_chunk > N && !do_prepack_lhs {
                         m_chunk = m_chunk / N * N;
                     }
-                    let n_row_mini_chunks = (m_chunk + (MR - 1)) / MR;
+                    let n_row_mini_chunks = m_chunk.div_ceil(MR);
 
                     let n_mini_jobs = n_col_mini_chunks * n_row_mini_chunks;
 
@@ -1519,8 +1526,7 @@ pub unsafe fn gemm_blocked_generic_with_stack<
                                     + (col_outer + col_inner) as isize * dst_cs,
                             );
 
-                            let func =
-                                dispatcher[(m_chunk_inner + (N - 1)) / N - 1][n_chunk_inner - 1];
+                            let func = dispatcher[m_chunk_inner.div_ceil(N) - 1][n_chunk_inner - 1];
 
                             if do_pack_lhs && !did_pack_lhs[i] {
                                 Lhs::pack_lhs::<S, N, MR>(
@@ -2299,16 +2305,21 @@ pub unsafe fn gemm_blocked_generic_team<
     });
 }
 
+// `crate::microkernel` must resolve in the invoking crate, which defines its own microkernel
+// module; `$crate` would point at gemm-common instead.
+#[allow(clippy::crate_in_macro_def)]
 #[macro_export]
 macro_rules! __inject_mod {
     ($module: ident, $ty: ident, $N: expr, $simd: ident, $requires_packed_rhs: expr) => {
         mod $module {
             use super::*;
-            use crate::gemm_common::simd::MixedSimd;
             use crate::microkernel::$module::$ty::*;
+            use $crate::simd::MixedSimd;
             const N: usize = $N;
 
             #[inline(never)]
+            // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+            #[allow(clippy::too_many_arguments)]
             pub unsafe fn gemm_basic(
                 m: usize,
                 n: usize,
@@ -2357,6 +2368,8 @@ macro_rules! __inject_mod {
             /// `gemm_basic`, with the packing buffers taken from `stack` when it is given and
             /// `parallelism` is `Parallelism::None` (see `gemm_basic_generic_with_stack`).
             #[inline(never)]
+            // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+            #[allow(clippy::too_many_arguments)]
             pub unsafe fn gemm_basic_with_stack(
                 m: usize,
                 n: usize,
@@ -2547,6 +2560,9 @@ macro_rules! __inject_mod {
     };
 }
 
+// `crate::microkernel` must resolve in the invoking crate, which defines its own microkernel
+// module; `$crate` would point at gemm-common instead.
+#[allow(clippy::crate_in_macro_def)]
 #[macro_export]
 macro_rules! __inject_mod_cplx {
     ($module: ident, $ty: ident, $N: expr, $simd: ident) => {
@@ -2554,10 +2570,12 @@ macro_rules! __inject_mod_cplx {
             mod [<$module _cplx>] {
                 use super::*;
                 use crate::microkernel::$module::$ty::*;
-                use crate::gemm_common::simd::MixedSimd;
+                use $crate::simd::MixedSimd;
                 const N: usize = $N;
 
                 #[inline(never)]
+                // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+                #[allow(clippy::too_many_arguments)]
                 pub unsafe fn gemm_basic_cplx(
                     m: usize,
                     n: usize,
@@ -2606,6 +2624,8 @@ macro_rules! __inject_mod_cplx {
                 /// `gemm_basic_cplx`, with the packing buffers taken from `stack` (see
                 /// `gemm_basic_generic_with_stack`).
                 #[inline(never)]
+                // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+                #[allow(clippy::too_many_arguments)]
                 pub unsafe fn gemm_basic_cplx_with_stack(
                     m: usize,
                     n: usize,
@@ -2799,6 +2819,8 @@ macro_rules! __inject_sme_gate {
             const THRESHOLDS: $crate::sme_thresholds::SmeThresholds = $sme_thresholds;
 
             #[inline(never)]
+            // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+            #[allow(clippy::too_many_arguments)]
             pub unsafe fn gemm_basic(
                 m: usize,
                 n: usize,
@@ -2845,6 +2867,8 @@ macro_rules! __inject_sme_gate {
             }
 
             #[inline(never)]
+            // Microkernel ABI: the pointer/stride/flag arguments mirror the matrix layout.
+            #[allow(clippy::too_many_arguments)]
             pub unsafe fn gemm_basic_with_stack(
                 m: usize,
                 n: usize,

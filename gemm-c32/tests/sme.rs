@@ -56,6 +56,8 @@ fn reference(
     }
 }
 
+// Test helper: shape, alpha/beta, layout and conjugation flags.
+#[allow(clippy::too_many_arguments)]
 fn check(
     m: usize,
     n: usize,

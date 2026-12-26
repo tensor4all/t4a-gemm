@@ -43,6 +43,8 @@ pub trait MixedRealGemmToF64: mixed_sealed::Sealed + Copy + Send + Sync + 'stati
 impl MixedRealGemmToF64 for (f32, f32) {}
 impl MixedRealGemmToF64 for (f32, f64) {}
 
+// Kernel dispatch ABI: the pointer/stride/flag arguments mirror the matrix layout.
+#[allow(clippy::too_many_arguments)]
 unsafe fn gemm_dispatch<T: 'static>(
     m: usize,
     n: usize,
@@ -196,6 +198,12 @@ unsafe fn gemm_dispatch<T: 'static>(
 /// Under `std` the packing buffers are thread-locals of `gemm-common`: a call allocates on a
 /// thread's first call and when a product needs more than the buffer that thread holds.
 /// [`gemm_with_stack`] takes them from the caller instead.
+///
+/// # Safety
+///
+/// The pointers and strides must describe valid `m x n`, `m x k`, and `k x n` matrices. `dst`
+/// must not alias either operand, and every negative-stride origin must address the logical
+/// `(0, 0)` element.
 ///
 /// # Panics
 ///
@@ -1103,6 +1111,8 @@ pub(crate) unsafe fn gemm_mixed_imp<Lhs: 'static, Rhs: 'static>(
     }
 }
 
+// Test-only scalar reference kernel with the same pointer/stride ABI as the real one.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 #[cfg(test)]
 pub unsafe fn gemm_fallback<T>(
@@ -1145,9 +1155,10 @@ pub unsafe fn gemm_fallback<T>(
             *dst = accum
         });
     });
-    return;
 }
 
+// Test-only scalar reference kernel with the same pointer/stride ABI as the real one.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 #[cfg(test)]
 pub(crate) unsafe fn gemm_cplx_fallback<T>(
@@ -1189,23 +1200,22 @@ pub(crate) unsafe fn gemm_cplx_fallback<T>(
                 let rhs = &*rhs.wrapping_offset(depth as isize * rhs_rs + col as isize * rhs_cs);
 
                 match (conj_lhs, conj_rhs) {
-                    (true, true) => accum = &accum + &(lhs.conj() * rhs.conj()),
-                    (true, false) => accum = &accum + &(lhs.conj() * rhs),
-                    (false, true) => accum = &accum + &(lhs * rhs.conj()),
-                    (false, false) => accum = &accum + &(lhs * rhs),
+                    (true, true) => accum = accum + (lhs.conj() * rhs.conj()),
+                    (true, false) => accum = accum + (lhs.conj() * rhs),
+                    (false, true) => accum = accum + (lhs * rhs.conj()),
+                    (false, false) => accum = accum + (lhs * rhs),
                 }
             }
-            accum = &accum * &beta;
+            accum = accum * beta;
 
             let dst = dst.wrapping_offset(row as isize * dst_rs + col as isize * dst_cs);
             if read_dst {
                 match conj_dst {
-                    true => accum = &accum + &(&alpha * (*dst).conj()),
-                    false => accum = &accum + &(&alpha * &*dst),
+                    true => accum = accum + (alpha * (*dst).conj()),
+                    false => accum = accum + (alpha * *dst),
                 }
             }
             *dst = accum
         });
     });
-    return;
 }
