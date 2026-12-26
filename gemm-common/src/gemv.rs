@@ -5,6 +5,14 @@ use seq_macro::seq;
 
 use crate::simd::{Boilerplate, MixedSimd, Simd};
 
+/// # Safety
+///
+/// `dst`, `lhs` and `rhs` must point to valid `m x n`, `m x k` and `k x n` matrices with the
+/// given element strides, `dst` must be writable and unaliased with `lhs`/`rhs`, and `n` must be
+/// 1.
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub unsafe fn gemv<
     T: Copy
@@ -89,6 +97,15 @@ pub unsafe fn gemv<
 
 // dst, lhs are colmajor
 // n is small
+///
+/// # Safety
+///
+/// The pointers must be valid for the `m x k` LHS, `k x n` RHS and `m x n` destination matrices
+/// described by `m`, `n`, `k` and the element strides, and `dst` must not alias `lhs` or `rhs`.
+/// `lhs_rs` and `dst_rs` must be 1 (checked by assertion).
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub unsafe fn mixed_gemv_colmajor<
     Lhs: Boilerplate + One + Zero,
@@ -118,16 +135,18 @@ pub unsafe fn mixed_gemv_colmajor<
     alpha: Acc,
     beta: Acc,
 ) {
+    // Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change
+    // the call ABI of every kernel entry point.
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     unsafe fn implementation<
-        'a,
         Lhs: Boilerplate + One + Zero,
         Rhs: Boilerplate + One + Zero,
         Dst: Boilerplate + One + Zero,
         Acc: Boilerplate + One + Zero,
         S: MixedSimd<Lhs, Rhs, Dst, Acc>,
     >(
-        noalias_dst: (&'a mut [Dst],),
+        noalias_dst: (&mut [Dst],),
         simd: S,
         m: usize,
         k: usize,
@@ -324,6 +343,15 @@ pub unsafe fn mixed_gemv_colmajor<
 // lhs is rowmajor
 // rhs is colmajor
 // n is small
+///
+/// # Safety
+///
+/// The pointers must be valid for the `m x k` LHS, `k x n` RHS and `m x n` destination matrices
+/// described by `m`, `n`, `k` and the element strides, and `dst` must not alias `lhs` or `rhs`.
+/// `lhs_cs` and `rhs_rs` must be 1 (checked by assertion).
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub unsafe fn mixed_gemv_rowmajor<
     Lhs: Boilerplate + One + Zero,
@@ -353,9 +381,11 @@ pub unsafe fn mixed_gemv_rowmajor<
     alpha: Acc,
     beta: Acc,
 ) {
+    // Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change
+    // the call ABI of every kernel entry point.
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     unsafe fn implementation<
-        'a,
         Lhs: Boilerplate + One + Zero,
         Rhs: Boilerplate + One + Zero,
         Dst: Boilerplate + One + Zero,
@@ -433,16 +463,16 @@ pub unsafe fn mixed_gemv_rowmajor<
                         let mut acc7 = simd.simd_splat(Acc::zero());
 
                         while depth < k_lane8 {
-                            let lhs0 = *(lhs.wrapping_add(depth + lane * 0) as *const S::LhsN);
-                            let rhs0 = *(rhs.wrapping_add(depth + lane * 0) as *const S::RhsN);
+                            let lhs0 = *(lhs.wrapping_add(depth) as *const S::LhsN);
+                            let rhs0 = *(rhs.wrapping_add(depth) as *const S::RhsN);
                             acc0 = simd.simd_mult_add(
                                 simd.simd_from_lhs(lhs0),
                                 simd.simd_from_rhs(rhs0),
                                 acc0,
                             );
 
-                            let lhs1 = *(lhs.wrapping_add(depth + lane * 1) as *const S::LhsN);
-                            let rhs1 = *(rhs.wrapping_add(depth + lane * 1) as *const S::RhsN);
+                            let lhs1 = *(lhs.wrapping_add(depth + lane) as *const S::LhsN);
+                            let rhs1 = *(rhs.wrapping_add(depth + lane) as *const S::RhsN);
                             acc1 = simd.simd_mult_add(
                                 simd.simd_from_lhs(lhs1),
                                 simd.simd_from_rhs(rhs1),
@@ -529,8 +559,8 @@ pub unsafe fn mixed_gemv_rowmajor<
                         }
 
                         while depth < k {
-                            let lhs0 = *(lhs.wrapping_add(depth + 0));
-                            let rhs0 = *(rhs.wrapping_add(depth + 0));
+                            let lhs0 = *(lhs.wrapping_add(depth));
+                            let rhs0 = *(rhs.wrapping_add(depth));
 
                             acc0 = simd.mult_add(simd.from_lhs(lhs0), simd.from_rhs(rhs0), acc0);
 

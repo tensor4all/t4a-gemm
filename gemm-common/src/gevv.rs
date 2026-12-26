@@ -1,6 +1,13 @@
 use crate::simd::Simd;
 use num_traits::{One, Zero};
 
+/// # Safety
+///
+/// `dst`, `lhs` and `rhs` must point to valid `m x n`, `m x k` and `k x n` matrices with the
+/// given element strides, and `dst` must be writable and unaliased with `lhs`/`rhs`.
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub unsafe fn gevv<
     T: Copy

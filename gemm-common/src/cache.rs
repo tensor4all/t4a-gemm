@@ -348,16 +348,14 @@ fn cache_info() -> Option<[CacheInfo; 3]> {
                             if level == 3 {
                                 shared_count = 1;
                             }
-                            if level > 0 {
-                                if cache_info.cache_line_bytes
+                            if level > 0
+                                && cache_info.cache_line_bytes
                                     >= all_info[level - 1].cache_line_bytes
-                                {
-                                    all_info[level - 1].associativity = cache_info.associativity;
-                                    all_info[level - 1].cache_line_bytes =
-                                        cache_info.cache_line_bytes;
-                                    all_info[level - 1].cache_bytes =
-                                        cache_info.cache_bytes / shared_count;
-                                }
+                            {
+                                all_info[level - 1].associativity = cache_info.associativity;
+                                all_info[level - 1].cache_line_bytes = cache_info.cache_line_bytes;
+                                all_info[level - 1].cache_bytes =
+                                    cache_info.cache_bytes / shared_count;
                             }
                         }
                     }
@@ -384,24 +382,21 @@ fn cache_info() -> Option<[CacheInfo; 3]> {
                             let mut info = CACHE_INFO_DEFAULT;
                             for line in lscpu.lines().skip(1) {
                                 let mut iter = line.split_whitespace();
-                                if let [Some(cache_type), Some(level), Some(ways), Some(coherency_size), Some(one_size)] = [
+                                if let [Some("Data" | "Unified"), Some(level), Some(ways), Some(coherency_size), Some(one_size)] = [
                                     iter.next(),
                                     iter.next(),
                                     iter.next(),
                                     iter.next(),
                                     iter.next(),
                                 ] {
-                                    if let "Data" | "Unified" = cache_type {
-                                        let level = level.parse::<usize>().unwrap();
-                                        let ways = ways.parse::<usize>().unwrap();
-                                        let coherency_size =
-                                            coherency_size.parse::<usize>().unwrap();
-                                        let one_size = one_size.parse::<usize>().unwrap();
+                                    let level = level.parse::<usize>().unwrap();
+                                    let ways = ways.parse::<usize>().unwrap();
+                                    let coherency_size = coherency_size.parse::<usize>().unwrap();
+                                    let one_size = one_size.parse::<usize>().unwrap();
 
-                                        info[level - 1].associativity = ways;
-                                        info[level - 1].cache_line_bytes = coherency_size;
-                                        info[level - 1].cache_bytes = one_size;
-                                    }
+                                    info[level - 1].associativity = ways;
+                                    info[level - 1].cache_line_bytes = coherency_size;
+                                    info[level - 1].cache_bytes = one_size;
                                 }
                             }
                             return Some(info);
@@ -488,7 +483,7 @@ fn cache_info() -> Option<[CacheInfo; 3]> {
                                                 cache_kb: usize,
                                                 cache_line_bytes: u8|
                              -> CacheInfo {
-                                let cache_bytes = cache_kb as usize * 1024;
+                                let cache_bytes = cache_kb * 1024;
                                 let cache_line_bytes = cache_line_bytes as usize;
 
                                 use raw_cpuid::Associativity::*;

@@ -25,16 +25,28 @@ pub mod scalar {
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul(lhs: T, rhs: T) -> T {
             lhs * rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_add(lhs: T, rhs: T) -> T {
             lhs + rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul_add(a: T, b: T, c: T) -> T {
             a * b + c
         }
@@ -82,30 +94,52 @@ pub mod fma {
 
         #[inline(always)]
         unsafe fn mul(lhs: Pack, rhs: Pack) -> Pack {
-            transmute(_mm256_mul_ps(transmute(lhs), transmute(rhs)))
+            transmute(_mm256_mul_ps(
+                transmute::<[f32; 8], __m256>(lhs),
+                transmute::<[f32; 8], __m256>(rhs),
+            ))
         }
 
         #[inline(always)]
         unsafe fn add(lhs: Pack, rhs: Pack) -> Pack {
-            transmute(_mm256_add_ps(transmute(lhs), transmute(rhs)))
+            transmute(_mm256_add_ps(
+                transmute::<[f32; 8], __m256>(lhs),
+                transmute::<[f32; 8], __m256>(rhs),
+            ))
         }
 
         #[inline(always)]
         unsafe fn mul_add(a: Pack, b: Pack, c: Pack) -> Pack {
-            transmute(_mm256_fmadd_ps(transmute(a), transmute(b), transmute(c)))
+            transmute(_mm256_fmadd_ps(
+                transmute::<[f32; 8], __m256>(a),
+                transmute::<[f32; 8], __m256>(b),
+                transmute::<[f32; 8], __m256>(c),
+            ))
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul(lhs: T, rhs: T) -> T {
             lhs * rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_add(lhs: T, rhs: T) -> T {
             lhs + rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul_add(a: T, b: T, c: T) -> T {
             gemm_common::simd::v3_fmaf(a, b, c)
         }
@@ -123,14 +157,22 @@ pub mod fma {
         ];
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// `ptr` must be valid for reading `len` elements with `len <= N`, and the caller must
+        /// have the target features required by the `fma` module (AVX/FMA) enabled.
         pub unsafe fn partial_load(ptr: *const T, len: usize) -> [T; N] {
             transmute(_mm256_maskload_ps(
                 ptr,
-                transmute(*(U32_MASKS.as_ptr().add(len))),
+                transmute::<gemm_common::pulp::u32x8, __m256i>(*(U32_MASKS.as_ptr().add(len))),
             ))
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// The caller must have the target features required by the `fma` module (AVX/FMA)
+        /// enabled.
         pub unsafe fn reduce_sum(x: [T; N]) -> T {
             let x: __m256 = transmute(x);
             // a0 a1 a2 a3

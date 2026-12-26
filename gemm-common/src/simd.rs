@@ -12,6 +12,13 @@ pub use aarch64::*;
 use crate::gemm::{c32, c64};
 
 pub trait Simd: Copy + Send + Sync + 'static {
+    /// Runs `f` with the target features required by `Self` enabled.
+    ///
+    /// # Safety
+    ///
+    /// The current CPU must support the target features that `Self` requires (for example, the
+    /// features enabled by its `#[target_feature]` `vectorize` implementation), and `f` must be
+    /// sound to execute with those features enabled.
     unsafe fn vectorize<F: NullaryFnOnce>(f: F) -> F::Output;
 }
 
@@ -504,6 +511,10 @@ mod x86 {
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
 
+    /// # Safety
+    ///
+    /// No additional safety preconditions: this wrapper has no unsafe operations and is kept
+    /// `unsafe` to match the target-feature-gated microkernel call sites.
     #[inline(always)]
     pub unsafe fn v3_fmaf(a: f32, b: f32, c: f32) -> f32 {
         #[cfg(feature = "std")]
@@ -516,6 +527,10 @@ mod x86 {
         }
     }
 
+    /// # Safety
+    ///
+    /// No additional safety preconditions: this wrapper has no unsafe operations and is kept
+    /// `unsafe` to match the target-feature-gated microkernel call sites.
     #[inline(always)]
     pub unsafe fn v3_fma(a: f64, b: f64, c: f64) -> f64 {
         #[cfg(feature = "std")]
@@ -2398,6 +2413,16 @@ pub mod aarch64 {
 pub trait Boilerplate: Copy + Send + Sync + core::fmt::Debug + 'static + PartialEq {}
 impl<T: Copy + Send + Sync + core::fmt::Debug + PartialEq + 'static> Boilerplate for T {}
 
+/// # Safety
+///
+/// Implementors must ensure that the associated `LhsN`/`RhsN`/`DstN`/`AccN` types match the
+/// register layout expected by the `simd_*` operations (several implementations transmute
+/// between them and architecture vector types), that every method is sound for the target
+/// features required by `Self`, and that `Self` is only constructed once those features have
+/// been detected (see `try_new`).
+// `from_lhs`/`from_rhs`/`from_dst` convert an operand element to the accumulator through the
+// selected SIMD backend (`self`), not constructors; the naming lint does not apply.
+#[allow(clippy::wrong_self_convention)]
 pub unsafe trait MixedSimd<Lhs, Rhs, Dst, Acc>: Simd {
     const SIMD_WIDTH: usize;
 

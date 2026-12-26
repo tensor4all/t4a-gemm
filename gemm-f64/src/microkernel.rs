@@ -25,16 +25,28 @@ pub mod scalar {
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul(lhs: T, rhs: T) -> T {
             lhs * rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_add(lhs: T, rhs: T) -> T {
             lhs + rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul_add(a: T, b: T, c: T) -> T {
             a * b + c
         }
@@ -82,30 +94,52 @@ pub mod fma {
 
         #[inline(always)]
         unsafe fn mul(lhs: Pack, rhs: Pack) -> Pack {
-            transmute(_mm256_mul_pd(transmute(lhs), transmute(rhs)))
+            transmute(_mm256_mul_pd(
+                transmute::<[f64; 4], __m256d>(lhs),
+                transmute::<[f64; 4], __m256d>(rhs),
+            ))
         }
 
         #[inline(always)]
         unsafe fn add(lhs: Pack, rhs: Pack) -> Pack {
-            transmute(_mm256_add_pd(transmute(lhs), transmute(rhs)))
+            transmute(_mm256_add_pd(
+                transmute::<[f64; 4], __m256d>(lhs),
+                transmute::<[f64; 4], __m256d>(rhs),
+            ))
         }
 
         #[inline(always)]
         unsafe fn mul_add(a: Pack, b: Pack, c: Pack) -> Pack {
-            transmute(_mm256_fmadd_pd(transmute(a), transmute(b), transmute(c)))
+            transmute(_mm256_fmadd_pd(
+                transmute::<[f64; 4], __m256d>(a),
+                transmute::<[f64; 4], __m256d>(b),
+                transmute::<[f64; 4], __m256d>(c),
+            ))
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul(lhs: T, rhs: T) -> T {
             lhs * rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_add(lhs: T, rhs: T) -> T {
             lhs + rhs
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// No additional preconditions: this helper performs only scalar arithmetic and is kept
+        /// `unsafe` to match the microkernel ABI.
         pub unsafe fn scalar_mul_add(a: T, b: T, c: T) -> T {
             gemm_common::simd::v3_fma(a, b, c)
         }
@@ -119,18 +153,29 @@ pub mod fma {
         ];
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// `ptr` must be valid for reading `len` elements with `len <= N`, and the caller must
+        /// have the target features required by the `fma` module (AVX/FMA) enabled.
         pub unsafe fn partial_load(ptr: *const T, len: usize) -> [T; N] {
             transmute(_mm256_maskload_pd(
                 ptr,
-                transmute(*(U64_MASKS.as_ptr().add(len))),
+                transmute::<gemm_common::pulp::u64x4, __m256i>(*(U64_MASKS.as_ptr().add(len))),
             ))
         }
 
         #[inline(always)]
+        /// # Safety
+        ///
+        /// The caller must have the target features required by the `fma` module (AVX/FMA)
+        /// enabled.
         pub unsafe fn reduce_sum(x: [T; N]) -> T {
             let x: __m256d = transmute(x);
             let x = _mm_add_pd(_mm256_castpd256_pd128(x), _mm256_extractf128_pd::<1>(x));
-            let hi = transmute(_mm_movehl_ps(transmute(x), transmute(x)));
+            let hi = transmute::<__m128, __m128d>(_mm_movehl_ps(
+                transmute::<__m128d, __m128>(x),
+                transmute::<__m128d, __m128>(x),
+            ));
             let r = _mm_add_sd(x, hi);
             _mm_cvtsd_f64(r)
         }

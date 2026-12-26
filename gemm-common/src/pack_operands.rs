@@ -264,6 +264,14 @@ unsafe fn pack_generic<T: Copy, const N: usize, const DST_WIDTH: usize>(
     }
 }
 
+/// # Safety
+///
+/// `src` must be readable as an `m x k` matrix with element strides `src_cs` (depth) and
+/// `src_rs` (rows), `dst` must be writable for `ceil(m / MR)` panels of `dst_stride` elements
+/// each with `dst_stride >= MR * k`, and `src` and `dst` must not overlap.
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub unsafe fn pack_lhs<T: Copy, const N: usize, const MR: usize, S: Simd>(
     _: S,
@@ -678,6 +686,14 @@ mod x86_pack {
     }
 }
 
+/// # Safety
+///
+/// `src` must be readable as an `n x k` matrix with element strides `src_cs` (columns) and
+/// `src_rs` (depth), `dst` must be writable for `ceil(n / NR)` panels of `dst_stride` elements
+/// each with `dst_stride >= NR * k`, and `src` and `dst` must not overlap.
+// Kernel ABI: the pointer/stride arguments mirror the matrix layout; a struct would change the
+// call ABI of every kernel entry point.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub unsafe fn pack_rhs<T: Copy, const N: usize, const NR: usize, S: Simd>(
     _: S,
