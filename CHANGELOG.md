@@ -4,8 +4,9 @@
 
 - Added `gemm_team_scratch_bound` and its per-dtype re-exports, an O(1)
   monotone upper bound for team workspaces (#46).
-- Fixed `kernel_params` to keep the team LHS bound above the query when the
-  RHS L2 way subtraction underflows (#48).
+- Fixed an unguarded RHS L2 way subtraction in `kernel_params` that panicked
+  with overflow checks and wrapped in release builds; release blocking is
+  unchanged (#48).
 - Aligned all seven workspace crates and their internal dependency
   requirements at 0.22.2.
 
